@@ -108,6 +108,19 @@ export function screenHasText(
   return findText(snapshot, text) >= 0;
 }
 
+/** How many characters fit in a field from a position inside it to the field's end. */
+export function roomInField(
+  snapshot: ScreenSnapshot,
+  field: ScreenField,
+  row: number,
+  col: number,
+): number {
+  const size = snapshot.rows * snapshot.cols;
+  const start = offsetOf(snapshot, field.row, field.col);
+  const into = (offsetOf(snapshot, row, col) - start + size) % size;
+  return field.length - into;
+}
+
 /** The field that holds a position (its data area), if any. */
 export function fieldAt(
   snapshot: ScreenSnapshot,

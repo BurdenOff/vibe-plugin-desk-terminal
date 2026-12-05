@@ -18,6 +18,7 @@ import {
   fieldAt,
   maskSecrets,
   resolveTarget,
+  roomInField,
   screenHasText,
   screenText,
   textAt,
@@ -208,6 +209,21 @@ describe("screen targets", () => {
     );
     expect(fieldAt(wrapped, 1, 1)?.col).toBe(2);
     expect(fieldAt(wrapped, 1, 2)?.col).toBe(2);
+  });
+
+  test("roomInField counts to the field's end, also for a field that wraps", () => {
+    const snap = screen(["", ""], [], { cols: 10 });
+    const field = { row: 1, col: 3, length: 5, protected: false, hidden: true };
+    expect(roomInField(snap, field, 1, 3)).toBe(5);
+    expect(roomInField(snap, field, 1, 7)).toBe(1);
+    const wrapping = {
+      row: 2,
+      col: 8,
+      length: 6,
+      protected: false,
+      hidden: true,
+    };
+    expect(roomInField(snap, wrapping, 1, 2)).toBe(2);
   });
 
   test("maskSecrets masks a secret that wraps onto the next row", () => {

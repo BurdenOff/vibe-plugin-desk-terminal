@@ -48,6 +48,7 @@ import { hasControls } from "./sanitize.js";
 import {
   maskSecrets,
   resolveTarget,
+  roomInField,
   screenHasText,
   screenText,
   textAt,
@@ -635,7 +636,7 @@ export class TerminalDeskBackend {
     entry: Entry,
     target: TerminalTarget,
     secret: boolean,
-  ): Promise<void> {
+  ): Promise<number | undefined> {
     const snapshot = await entry.session.snapshot();
     const resolved = resolveTarget(snapshot, target);
     if (!snapshot.formatted) {
@@ -646,7 +647,7 @@ export class TerminalDeskBackend {
           { reason: "VT_CURSOR_ROW" },
         );
       }
-      return;
+      return undefined;
     }
     const field = resolved.field;
     if (!field || field.protected) {
@@ -670,6 +671,7 @@ export class TerminalDeskBackend {
         : { row: resolved.row, col: resolved.col };
     await entry.session.moveCursor(at.row, at.col);
     if (secret || "field" in target) await entry.session.eraseToEndOfField();
+    return roomInField(snapshot, field, at.row, at.col);
   }
 
   /** TM1: only on the expected screen, only into a non-display input field (or at a VT prompt), never echoed back. */
@@ -686,8 +688,9 @@ export class TerminalDeskBackend {
         { reason: "EXPECTED_SCREEN_ABSENT" },
       );
     }
+    let room: number | undefined;
     try {
-      await this.placeCursor(entry, action.target, true);
+      room = await this.placeCursor(entry, action.target, true);
     } catch (err) {
       if (err instanceof TerminalDeskError && err.code === "TARGET_NOT_FOUND") {
         throw new TerminalDeskError(
@@ -720,6 +723,14 @@ export class TerminalDeskBackend {
         {
           reason: "SECRET_CONTROL_CHARACTERS",
         },
+      );
+    }
+    if (room !== undefined && secret.length > room) {
+      // 3270 would carry the rest into the next input field, which may be displayed.
+      throw new TerminalDeskError(
+        "TERMINAL_SECRET_FIELD_MISMATCH",
+        "The robot did not type the password: it is longer than the field",
+        { reason: "SECRET_LONGER_THAN_FIELD" },
       );
     }
     // Remember it first, so even an echo that arrives during the write is masked.

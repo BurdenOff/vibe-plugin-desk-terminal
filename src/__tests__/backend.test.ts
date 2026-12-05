@@ -54,7 +54,7 @@ function signOn(): ScreenSnapshot {
       { row: 2, col: 1, length: 14, protected: true, hidden: false },
       { row: 2, col: 15, length: 8, protected: false, hidden: false },
       { row: 3, col: 1, length: 14, protected: true, hidden: false },
-      { row: 3, col: 15, length: 8, protected: false, hidden: true },
+      { row: 3, col: 15, length: 20, protected: false, hidden: true },
     ],
   );
 }
@@ -429,6 +429,33 @@ describe("secret_fill (TM1)", () => {
     expect(h.sessions[0]?.calls).toContain("move 3,15");
     expect(h.sessions[0]?.calls).toContain("erase");
     expect(h.sessions[0]?.calls).toContain(`type ${CANARY.length}`);
+  });
+
+  test("refuses a secret longer than the room left in the field (no overflow into the next field)", async () => {
+    const h = harness([
+      screen(
+        ["SIGN ON TO TSO", "CANARY ===> ", "NEXT ===> ", ""],
+        [
+          { row: 1, col: 1, length: 14, protected: true, hidden: false },
+          { row: 2, col: 1, length: 12, protected: true, hidden: false },
+          { row: 2, col: 13, length: 8, protected: false, hidden: true },
+          { row: 3, col: 1, length: 10, protected: true, hidden: false },
+          { row: 3, col: 11, length: 8, protected: false, hidden: false },
+        ],
+      ),
+    ]);
+    await act(h, connect, context(TN3270));
+    const result = await act(
+      h,
+      {
+        ...passwordStep,
+        target: { by: "terminal", position: { row: 2, col: 19 } },
+      },
+      context(TN3270),
+    );
+    expect(codeOf(result)).toBe("TERMINAL_SECRET_FIELD_MISMATCH");
+    expect(reasonOf(result)).toBe("SECRET_LONGER_THAN_FIELD");
+    expect(h.sessions[0]?.calls.some((c) => c.startsWith("type"))).toBe(false);
   });
 
   test("refuses when the expected screen is not showing", async () => {
