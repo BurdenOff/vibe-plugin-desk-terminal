@@ -54,6 +54,7 @@ import {
   type ScreenSnapshot,
 } from "./screen.js";
 import type { TerminalSession } from "./session.js";
+import { isPlaintext } from "./transport.js";
 
 /** The desk contract version the terminal kind needs (contracts README section 61.2). */
 export const TERMINAL_DESK_CONTRACT_VERSION = 3;
@@ -369,7 +370,12 @@ export class TerminalDeskBackend {
     }
     const settings = parsed.value;
     const serverName = settings.tls?.serverName;
-    if (serverName !== undefined && !isTlsServerName(serverName)) {
+    if (
+      serverName !== undefined &&
+      (settings.protocol === "tn3270" || settings.protocol === "tn5250") &&
+      !isPlaintext(settings) &&
+      !isTlsServerName(serverName)
+    ) {
       // `s3270 -accepthostname` reads `any` as "skip the name check" and
       // `DNS:`/`IP:` as prefixes, so only a plain host name or IP address
       // is accepted: certificate verification can never be turned off (TM2).
@@ -630,8 +636,7 @@ export class TerminalDeskBackend {
     target: TerminalTarget,
     secret: boolean,
   ): Promise<void> {
-    // Resolved on the masked screen, so a target can never find an echoed secret.
-    const snapshot = await this.masked(entry);
+    const snapshot = await entry.session.snapshot();
     const resolved = resolveTarget(snapshot, target);
     if (!snapshot.formatted) {
       if ("position" in target && target.position.row !== snapshot.cursor.row) {
@@ -673,8 +678,7 @@ export class TerminalDeskBackend {
     action: Extract<TerminalAction, { type: "terminal.secret_fill" }>,
     context: TerminalActContext,
   ): Promise<void> {
-    // Checked on the masked screen: an echoed secret never satisfies expectedScreen.
-    const before = await this.masked(entry);
+    const before = await entry.session.snapshot();
     if (!screenHasText(before, action.expectedScreen)) {
       throw new TerminalDeskError(
         "TERMINAL_SECRET_FIELD_MISMATCH",

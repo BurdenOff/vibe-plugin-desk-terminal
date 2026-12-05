@@ -17,7 +17,6 @@
  * cannot change between the check and the start. Without a pinned binary the
  * plugin does not offer `tn3270`.
  */
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -83,34 +82,16 @@ export interface FindS3270Options {
   /** Replaces the file reads. Tests only. */
   readFile?: (path: string) => Uint8Array;
   exists?: (path: string) => boolean;
-  /** Replaces running the pinned copy with `--help`. Tests only. */
-  helpText?: (path: string) => string;
 }
 
-/** The pinned copy's `--help` text: no shell, an argument array, an empty environment, 5 seconds at most. */
-function defaultHelpText(path: string): string {
-  const result = spawnSync(path, ["--help"], {
-    env: {},
-    encoding: "utf8",
-    timeout: 5_000,
-    shell: false,
-  });
-  return `${result.stdout ?? ""}${result.stderr ?? ""}`;
-}
-
-/** Whether a pinned build takes `-tlsminprotocol`: known for the packaged pins, asked of the binary for an owner pin. */
-export function supportsTlsMinProtocol(
-  sha256: string,
-  path: string,
-  helpText: (path: string) => string,
-): boolean {
-  if (PINS_WITHOUT_TLS_MIN_PROTOCOL.has(sha256)) return false;
-  if (KNOWN_S3270_SHA256[sha256] !== undefined) return true;
-  try {
-    return /(^|\s)-tlsminprotocol\b/m.test(helpText(path));
-  } catch {
-    return false;
-  }
+/**
+ * Whether a pinned build takes `-tlsminprotocol`. Only the packaged builds
+ * known to lack it start without it. Every other pin, the machine owner's
+ * own included, starts with it, so a build that does not know the option
+ * exits before it connects: the TLS 1.2 floor fails closed (document 30 TM2).
+ */
+export function supportsTlsMinProtocol(sha256: string): boolean {
+  return !PINS_WITHOUT_TLS_MIN_PROTOCOL.has(sha256);
 }
 
 export type FindS3270Result =
@@ -169,11 +150,7 @@ export function findPinnedS3270(options: FindS3270Options): FindS3270Result {
     renameSync(temp, target);
   }
   chmodSync(target, 0o700);
-  const tlsMinProtocol = supportsTlsMinProtocol(
-    sha256,
-    target,
-    options.helpText ?? defaultHelpText,
-  );
+  const tlsMinProtocol = supportsTlsMinProtocol(sha256);
   return {
     ok: true,
     pin: { path: target, sha256, source: pinSource, tlsMinProtocol },

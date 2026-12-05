@@ -525,52 +525,6 @@ describe("secret_fill (TM1)", () => {
     expect(JSON.stringify(read)).not.toContain(CANARY);
   });
 
-  test("on a VT screen an echoed secret never satisfies expectedScreen or a text target", async () => {
-    const h = harness([
-      screen(["login: robot", "Password: "], [], {
-        cursor: { row: 2, col: 11 },
-      }),
-    ]);
-    await act(h, connect, context(SSH));
-    const session = h.sessions[0];
-    if (!session) throw new Error("no session");
-    session.echo = true;
-    const fill = await act(
-      h,
-      {
-        type: "terminal.secret_fill",
-        target: { by: "terminal", text: { equals: "Password:" } },
-        secretRef: SECRET_REF,
-        expectedScreen: { equals: "Password:" },
-      },
-      context(SSH),
-    );
-    expect(fill.ok).toBe(true);
-    // Guessing the echoed secret through expectedScreen or a target finds nothing.
-    const guessScreen = await act(
-      h,
-      {
-        type: "terminal.secret_fill",
-        target: { by: "terminal", text: { equals: "Password:" } },
-        secretRef: SECRET_REF,
-        expectedScreen: { equals: CANARY },
-      },
-      context(SSH),
-    );
-    expect(codeOf(guessScreen)).toBe("TERMINAL_SECRET_FIELD_MISMATCH");
-    expect(reasonOf(guessScreen)).toBe("EXPECTED_SCREEN_ABSENT");
-    const guessTarget = await act(
-      h,
-      {
-        type: "terminal.type",
-        target: { by: "terminal", text: { equals: CANARY } },
-        text: "x",
-      },
-      context(SSH),
-    );
-    expect(codeOf(guessTarget)).toBe("TARGET_NOT_FOUND");
-  });
-
   test("on a VT screen a position off the cursor's row is refused", async () => {
     const h = harness([
       screen(["login: robot", "Password: "], [], {

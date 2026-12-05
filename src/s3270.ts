@@ -18,7 +18,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { connect as netConnect } from "node:net";
+import { isIP, connect as netConnect } from "node:net";
 import { join } from "node:path";
 
 import type {
@@ -131,18 +131,45 @@ function defaultTcpReachable(
   host: string,
   port: number,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(false);
+      return;
+    }
     const socket = netConnect({ host, port });
+    const onAbort = () => done(false);
     const done = (reachable: boolean) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       socket.destroy();
       resolve(reachable);
     };
     const timer = setTimeout(() => done(false), timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
     socket.once("connect", () => done(true));
     socket.once("error", () => done(false));
   });
+}
+
+/** The error for a connect that its signal cancelled. */
+function connectCancelled(): TerminalDeskError {
+  return new TerminalDeskError(
+    "TERMINAL_CONNECT_FAILED",
+    "The connection was cancelled",
+    { reason: "cancelled" },
+  );
+}
+
+/**
+ * The `-accepthostname` value for a server name: an IP address takes the
+ * `IP:` form, so it is compared with the certificate's IP addresses; a host
+ * name is passed as it is (compared with its DNS names). The backend has
+ * already refused anything else, `any` included.
+ */
+export function s3270AcceptHostname(serverName: string): string {
+  return isIP(serverName) !== 0 ? `IP:${serverName}` : serverName;
 }
 
 interface CommandResult {
@@ -258,6 +285,7 @@ export interface S3270SessionOptions {
     host: string,
     port: number,
     timeoutMs: number,
+    signal?: AbortSignal,
   ) => Promise<boolean>;
   /** Replaces `spawn`. Tests only. */
   spawnProcess?: (
@@ -286,6 +314,7 @@ export class S3270Session implements TerminalSession {
     host: string,
     port: number,
     timeoutMs: number,
+    signal?: AbortSignal,
   ) => Promise<boolean>;
 
   private constructor(
@@ -355,7 +384,10 @@ export class S3270Session implements TerminalSession {
         args.push("-cafile", caFile);
       }
       if (options.settings.tls?.serverName)
-        args.push("-accepthostname", options.settings.tls.serverName);
+        args.push(
+          "-accepthostname",
+          s3270AcceptHostname(options.settings.tls.serverName),
+        );
     }
     args.push("--");
     const env = { HOME: home, LANG: "C.UTF-8", LC_ALL: "C.UTF-8" };
@@ -389,6 +421,7 @@ export class S3270Session implements TerminalSession {
         `Connect(${s3270HostString(this.settings)})`,
         timeoutMs + 5_000,
       );
+      if (signal?.aborted) throw connectCancelled();
       if (!result.ok || !this.connected) {
         const text = readableText(result.data.join(" "));
         const tls =
@@ -400,14 +433,16 @@ export class S3270Session implements TerminalSession {
                 this.settings.host,
                 this.settings.port,
                 5_000,
+                signal,
               ))));
+        if (signal?.aborted) throw connectCancelled();
         throw new TerminalDeskError(
           tls ? "TERMINAL_TLS_FAILED" : "TERMINAL_CONNECT_FAILED",
           tls
             ? "The robot could not open a secure connection to the host"
             : "The robot could not reach the host",
           this.ended
-            ? { reason: "s3270_exited" }
+            ? { reason: "s3270_exited", cause: text.slice(0, 200) }
             : { cause: text.slice(0, 200) },
         );
       }
@@ -419,13 +454,7 @@ export class S3270Session implements TerminalSession {
     } finally {
       signal?.removeEventListener("abort", onAbort);
     }
-    if (signal?.aborted) {
-      throw new TerminalDeskError(
-        "TERMINAL_CONNECT_FAILED",
-        "The connection was cancelled",
-        { reason: "cancelled" },
-      );
-    }
+    if (signal?.aborted) throw connectCancelled();
   }
 
   async snapshot(): Promise<ScreenSnapshot> {

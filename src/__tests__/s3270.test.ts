@@ -21,6 +21,7 @@ import {
   parseReadBuffer,
   quoteS3270,
   S3270Session,
+  s3270AcceptHostname,
   s3270CodePage,
   s3270HostString,
   s3270KeyAction,
@@ -109,64 +110,39 @@ describe("s3270 builds without -tlsminprotocol (suite3270 before 4.2)", () => {
     "2a74373b76d9703d5713ff5ff5e92bb1e2476cc03de94f5653d127981aa526ed";
   const UBUNTU_2604_AMD64 =
     "8e489f271169075a4c97c9fd002cecc0fc2adaff287e3339ba121fa7e6e808e5";
-  const never = () => {
-    throw new Error("a packaged pin is never asked");
-  };
 
-  test("the packaged pins are known: 24.04 (4.1) without it, 26.04 (4.3) with it", () => {
+  test("only the packaged 4.1 pins start without it; every other pin keeps it (fails closed)", () => {
     expect(KNOWN_S3270_SHA256[UBUNTU_2404_AMD64]).toContain("4.1ga10");
-    expect(supportsTlsMinProtocol(UBUNTU_2404_AMD64, "/x", never)).toBe(false);
+    expect(supportsTlsMinProtocol(UBUNTU_2404_AMD64)).toBe(false);
     expect(
       supportsTlsMinProtocol(
         "df454b4a382219814dc30837d7cf781427d56f9d5170f6dee54e781f4afe2953",
-        "/x",
-        never,
       ),
     ).toBe(false);
-    expect(supportsTlsMinProtocol(UBUNTU_2604_AMD64, "/x", never)).toBe(true);
-  });
-
-  test("an owner-pinned build is asked through --help; a failure means no option", () => {
-    const sha = "ab".repeat(32);
-    expect(
-      supportsTlsMinProtocol(
-        sha,
-        "/x",
-        () =>
-          "  -tlsminprotocol SSL2|SSL3|TLS1|TLS1_1|TLS1_2|TLS1_3\n     TLS minimum protocol version\n",
-      ),
-    ).toBe(true);
-    expect(
-      supportsTlsMinProtocol(sha, "/x", () => "  -verifycert\n  -cafile <f>\n"),
-    ).toBe(false);
-    expect(
-      supportsTlsMinProtocol(sha, "/x", () => {
-        throw new Error("spawn failed");
-      }),
-    ).toBe(false);
+    expect(supportsTlsMinProtocol(UBUNTU_2604_AMD64)).toBe(true);
+    // An owner's own pin is never asked; it starts with the option.
+    expect(supportsTlsMinProtocol("ab".repeat(32))).toBe(true);
   });
 
   test("findPinnedS3270 records the answer on the pin", () => {
     const bytes = new TextEncoder().encode("owner build");
     const sha = createHash("sha256").update(bytes).digest("hex");
     const files = new Map<string, Uint8Array>([["/usr/bin/s3270", bytes]]);
-    const io = {
-      readFile: (path: string) => files.get(path) ?? Uint8Array.of(),
-      exists: (path: string) => files.has(path) || existsSync(path),
-    };
-    const asked: string[] = [];
     const found = findPinnedS3270({
       dataDir: tempDir(),
       ownerPins: sha,
-      helpText: (path) => {
-        asked.push(path);
-        return "-tlsminprotocol TLS1_2";
-      },
-      ...io,
+      readFile: (path: string) => files.get(path) ?? Uint8Array.of(),
+      exists: (path: string) => files.has(path) || existsSync(path),
     });
     expect(found.ok && found.pin.tlsMinProtocol).toBe(true);
-    // The verified copy is what is asked, never the original path.
-    expect(asked).toEqual([found.ok ? found.pin.path : ""]);
+  });
+
+  test("an IP address server name takes the IP: form of -accepthostname", () => {
+    expect(s3270AcceptHostname("10.0.0.1")).toBe("IP:10.0.0.1");
+    expect(s3270AcceptHostname("::1")).toBe("IP:::1");
+    expect(s3270AcceptHostname("mainframe.example.com")).toBe(
+      "mainframe.example.com",
+    );
   });
 
   test("a session of such a build starts with TLS verification but without the option", async () => {
@@ -531,6 +507,41 @@ describe("S3270Session with a stand-in s3270", () => {
           "Connection failed: mainframe.example.com/992: Connection refused",
       },
     });
+  });
+
+  test("a connect cancelled during the probe is reported as cancelled", async () => {
+    const workDir = tempDir();
+    const binary = join(workDir, "s3270");
+    writeFileSync(binary, "pinned");
+    const sha = createHash("sha256").update("pinned").digest("hex");
+    const controller = new AbortController();
+    let probeSignal: AbortSignal | undefined;
+    await expect(
+      S3270Session.open(
+        {
+          binaryPath: binary,
+          binarySha256: sha,
+          settings: TLS,
+          workDir,
+          tcpReachable: (_host, _port, _ms, signal) => {
+            probeSignal = signal;
+            controller.abort();
+            return Promise.resolve(true);
+          },
+          spawnProcess: fakeS3270(() => [
+            "data: Connection failed:",
+            "L U U N N 2 24 80 0 0 0x0 0.000",
+            "error",
+          ]),
+        },
+        1_000,
+        controller.signal,
+      ),
+    ).rejects.toMatchObject({
+      code: "TERMINAL_CONNECT_FAILED",
+      detail: { reason: "cancelled" },
+    });
+    expect(probeSignal).toBe(controller.signal);
   });
 
   test("the default probe tells a listening port from a closed one", async () => {
