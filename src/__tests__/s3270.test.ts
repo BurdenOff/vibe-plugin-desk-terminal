@@ -144,7 +144,7 @@ describe("finding and pinning s3270 (TM4, TM8)", () => {
     ).toBe(false);
     expect(DEFAULT_S3270_PATHS[0]).toBe("/usr/bin/s3270");
     expect(parseOwnerPins(undefined)).toEqual([]);
-    expect(Object.keys(KNOWN_S3270_SHA256)).toHaveLength(4);
+    expect(Object.keys(KNOWN_S3270_SHA256)).toHaveLength(5);
   });
 
   test("a binary that changed after it was pinned does not start", async () => {

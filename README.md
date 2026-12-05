@@ -20,7 +20,7 @@ vibe plugin install @vibecontrols/vibe-plugin-desk-terminal
 
 Desk plugins are never trusted by default, so the install asks for confirmation (`--yes` confirms in a non-interactive run), and the agent loads the plugin only when its `vibe-plugin.sig.json` verifies against the agent's trust root.
 
-**TN3270 needs `s3270`.** Install the operating system's package (`sudo apt install s3270` on Ubuntu or Debian). The plugin runs only a build whose SHA-256 it knows: the `/usr/bin/s3270` of the Ubuntu 24.04 (4.1ga10-1.1build2) and 26.04 (4.3ga10-5build1) packages, amd64 and arm64. It copies the verified binary into its own data folder and runs that copy, so the binary cannot change between the check and the start. Without a pinned `s3270` the plugin starts and simply does not offer `tn3270`.
+**TN3270 needs `s3270`.** Install the operating system's package (`sudo apt install s3270` on Ubuntu or Debian). The plugin runs only a build whose SHA-256 it knows: the `/usr/bin/s3270` of the Ubuntu 24.04 (4.1ga10-1.1build2) and 26.04 (4.3ga10-5build1) packages, amd64 and arm64, plus the 26.04 `amd64v3` build that x86-64-v3 machines install. It copies the verified binary into its own data folder and runs that copy, so the binary cannot change between the check and the start. Without a pinned `s3270` the plugin starts and simply does not offer `tn3270`.
 
 ## Configuration
 

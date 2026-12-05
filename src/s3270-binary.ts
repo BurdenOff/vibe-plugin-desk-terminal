@@ -4,8 +4,11 @@
  * The plugin does not ship `s3270`: it uses the operating system's package
  * (`apt install s3270` on Ubuntu and Debian), and only a binary whose SHA-256
  * is pinned may run. The pins below are the `/usr/bin/s3270` of the Ubuntu
- * packages, taken from the Launchpad-published `.deb` files (their SHA-256
- * checked against Launchpad's record). A machine owner may pin another build
+ * packages, taken from the `.deb` files the Ubuntu archive publishes (their
+ * SHA-256 checked against the archive's `Packages` index). Ubuntu 26.04 also
+ * publishes an `amd64v3` build of the same version for x86-64-v3 machines (the
+ * GitHub-hosted runners install it), and its binary differs, so it has its
+ * own pin. A machine owner may pin another build
  * locally with `vibe config --set desk-terminal.s3270-sha256=<hex>[,<hex>]`;
  * the agent config is owner-only, so a remote caller cannot add a pin.
  *
@@ -33,6 +36,8 @@ export const KNOWN_S3270_SHA256: Readonly<Record<string, string>> = {
     "Ubuntu 24.04 noble s3270 4.1ga10-1.1build2 arm64",
   "8e489f271169075a4c97c9fd002cecc0fc2adaff287e3339ba121fa7e6e808e5":
     "Ubuntu 26.04 resolute s3270 4.3ga10-5build1 amd64",
+  "39852f853efa2ba1de0ebb1da42381c353379b998f1e38d23364f997db6d21e0":
+    "Ubuntu 26.04 resolute s3270 4.3ga10-5build1 amd64v3",
   e5ce27883a7bf85db1fb598194c5f53e697cc12332b2854332c41b738e7d255a:
     "Ubuntu 26.04 resolute s3270 4.3ga10-5build1 arm64",
 };
