@@ -241,7 +241,12 @@ describe("the plugin", () => {
     const plugin = createDeskTerminalPlugin({
       findS3270: () => ({
         ok: true,
-        pin: { path: "/bin/true", sha256: "a".repeat(64), source: "test" },
+        pin: {
+          path: "/bin/true",
+          sha256: "a".repeat(64),
+          source: "test",
+          tlsMinProtocol: true,
+        },
       }),
       killSwitchPollMs: 20,
       openers: {
@@ -289,7 +294,12 @@ describe("the plugin", () => {
     expect(
       Object.keys(
         realOpeners(
-          { path: "/x/s3270", sha256: "a".repeat(64), source: "t" },
+          {
+            path: "/x/s3270",
+            sha256: "a".repeat(64),
+            source: "t",
+            tlsMinProtocol: false,
+          },
           "/x",
         ),
       ).sort(),

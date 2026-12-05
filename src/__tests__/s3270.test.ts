@@ -15,6 +15,7 @@ import {
   findPinnedS3270,
   KNOWN_S3270_SHA256,
   parseOwnerPins,
+  supportsTlsMinProtocol,
 } from "../s3270-binary.js";
 import {
   parseReadBuffer,
@@ -100,6 +101,130 @@ describe("s3270 strings (TM4)", () => {
     expect(
       screenFromCells(parseReadBuffer(["41 42"]), { row: 1, col: 1 }).formatted,
     ).toBe(false);
+  });
+});
+
+describe("s3270 builds without -tlsminprotocol (suite3270 before 4.2)", () => {
+  const UBUNTU_2404_AMD64 =
+    "2a74373b76d9703d5713ff5ff5e92bb1e2476cc03de94f5653d127981aa526ed";
+  const UBUNTU_2604_AMD64 =
+    "8e489f271169075a4c97c9fd002cecc0fc2adaff287e3339ba121fa7e6e808e5";
+  const never = () => {
+    throw new Error("a packaged pin is never asked");
+  };
+
+  test("the packaged pins are known: 24.04 (4.1) without it, 26.04 (4.3) with it", () => {
+    expect(KNOWN_S3270_SHA256[UBUNTU_2404_AMD64]).toContain("4.1ga10");
+    expect(supportsTlsMinProtocol(UBUNTU_2404_AMD64, "/x", never)).toBe(false);
+    expect(
+      supportsTlsMinProtocol(
+        "df454b4a382219814dc30837d7cf781427d56f9d5170f6dee54e781f4afe2953",
+        "/x",
+        never,
+      ),
+    ).toBe(false);
+    expect(supportsTlsMinProtocol(UBUNTU_2604_AMD64, "/x", never)).toBe(true);
+  });
+
+  test("an owner-pinned build is asked through --help; a failure means no option", () => {
+    const sha = "ab".repeat(32);
+    expect(
+      supportsTlsMinProtocol(
+        sha,
+        "/x",
+        () =>
+          "  -tlsminprotocol SSL2|SSL3|TLS1|TLS1_1|TLS1_2|TLS1_3\n     TLS minimum protocol version\n",
+      ),
+    ).toBe(true);
+    expect(
+      supportsTlsMinProtocol(sha, "/x", () => "  -verifycert\n  -cafile <f>\n"),
+    ).toBe(false);
+    expect(
+      supportsTlsMinProtocol(sha, "/x", () => {
+        throw new Error("spawn failed");
+      }),
+    ).toBe(false);
+  });
+
+  test("findPinnedS3270 records the answer on the pin", () => {
+    const bytes = new TextEncoder().encode("owner build");
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    const files = new Map<string, Uint8Array>([["/usr/bin/s3270", bytes]]);
+    const io = {
+      readFile: (path: string) => files.get(path) ?? Uint8Array.of(),
+      exists: (path: string) => files.has(path) || existsSync(path),
+    };
+    const asked: string[] = [];
+    const found = findPinnedS3270({
+      dataDir: tempDir(),
+      ownerPins: sha,
+      helpText: (path) => {
+        asked.push(path);
+        return "-tlsminprotocol TLS1_2";
+      },
+      ...io,
+    });
+    expect(found.ok && found.pin.tlsMinProtocol).toBe(true);
+    // The verified copy is what is asked, never the original path.
+    expect(asked).toEqual([found.ok ? found.pin.path : ""]);
+  });
+
+  test("a session of such a build starts with TLS verification but without the option", async () => {
+    const workDir = tempDir();
+    const binary = join(workDir, "s3270");
+    writeFileSync(binary, "old build");
+    const sha = createHash("sha256").update("old build").digest("hex");
+    let seenArgs: readonly string[] = [];
+    const session = await S3270Session.open(
+      {
+        binaryPath: binary,
+        binarySha256: sha,
+        settings: TLS,
+        tlsMinProtocol: false,
+        workDir,
+        spawnProcess: fakeS3270(
+          () => [STATUS_CONNECTED, "ok"],
+          (args) => {
+            seenArgs = args;
+          },
+        ),
+      },
+      5_000,
+    );
+    expect(seenArgs).toContain("-verifycert");
+    expect(seenArgs).not.toContain("-tlsminprotocol");
+    expect(seenArgs).not.toContain("-noverifycert");
+    await session.close();
+  });
+
+  test("an s3270 that exits before connecting says so", async () => {
+    const workDir = tempDir();
+    const binary = join(workDir, "s3270");
+    writeFileSync(binary, "exits");
+    const sha = createHash("sha256").update("exits").digest("hex");
+    let error: unknown;
+    try {
+      await S3270Session.open(
+        {
+          binaryPath: binary,
+          binarySha256: sha,
+          settings: TLS,
+          workDir,
+          spawnProcess: (command, args, env) => {
+            const child = fakeS3270(() => null)(command, args, env);
+            setTimeout(() => child.emit("exit", 1), 5);
+            return child;
+          },
+        },
+        2_000,
+      );
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toMatchObject({
+      code: "TERMINAL_CONNECT_FAILED",
+      detail: { reason: "s3270_exited" },
+    });
   });
 });
 
@@ -324,6 +449,137 @@ describe("S3270Session with a stand-in s3270", () => {
     await expect(
       open(TLS, "TLS: certificate verify failed"),
     ).rejects.toMatchObject({ code: "TERMINAL_TLS_FAILED" });
+  });
+
+  test("s3270 4.1 gives no reason: a TLS host that answers TCP is TERMINAL_TLS_FAILED, one that does not is TERMINAL_CONNECT_FAILED", async () => {
+    const workDir = tempDir();
+    const binary = join(workDir, "s3270");
+    writeFileSync(binary, "pinned");
+    const sha = createHash("sha256").update("pinned").digest("hex");
+    const probed: string[] = [];
+    const open = (settings: RobotCredentialTerminal, reachable: boolean) =>
+      S3270Session.open(
+        {
+          binaryPath: binary,
+          binarySha256: sha,
+          settings,
+          workDir,
+          tcpReachable: async (host, port) => {
+            probed.push(`${host}:${port}`);
+            return reachable;
+          },
+          spawnProcess: fakeS3270(() => [
+            "data: Connection failed:",
+            "\u0003\u0092\u009eE\u00ff",
+            "L U U N N 2 24 80 0 0 0x0 0.000",
+            "error",
+          ]),
+        },
+        1_000,
+      );
+    let error: unknown;
+    try {
+      await open(TLS, true);
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toMatchObject({
+      code: "TERMINAL_TLS_FAILED",
+      detail: { cause: "Connection failed:" },
+    });
+    await expect(open(TLS, false)).rejects.toMatchObject({
+      code: "TERMINAL_CONNECT_FAILED",
+      detail: { cause: "Connection failed:" },
+    });
+    // A plaintext connection is never probed: its failure is a connect failure.
+    await expect(open(PLAIN, true)).rejects.toMatchObject({
+      code: "TERMINAL_CONNECT_FAILED",
+    });
+    expect(probed).toEqual([
+      "mainframe.example.com:992",
+      "mainframe.example.com:992",
+    ]);
+  });
+
+  test("a named reason is used as it is, without a probe", async () => {
+    const workDir = tempDir();
+    const binary = join(workDir, "s3270");
+    writeFileSync(binary, "pinned");
+    const sha = createHash("sha256").update("pinned").digest("hex");
+    await expect(
+      S3270Session.open(
+        {
+          binaryPath: binary,
+          binarySha256: sha,
+          settings: TLS,
+          workDir,
+          tcpReachable: () => {
+            throw new Error("not probed");
+          },
+          spawnProcess: fakeS3270(() => [
+            "data: Connection failed: mainframe.example.com/992: Connection refused",
+            "L U U N N 2 24 80 0 0 0x0 0.000",
+            "error",
+          ]),
+        },
+        1_000,
+      ),
+    ).rejects.toMatchObject({
+      code: "TERMINAL_CONNECT_FAILED",
+      detail: {
+        cause:
+          "Connection failed: mainframe.example.com/992: Connection refused",
+      },
+    });
+  });
+
+  test("the default probe tells a listening port from a closed one", async () => {
+    const { createServer } = await import("node:net");
+    const server = createServer((socket) => socket.destroy());
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const closed = createServer();
+    await new Promise<void>((resolve) =>
+      closed.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const closedAddress = closed.address();
+    const closedPort =
+      typeof closedAddress === "object" && closedAddress
+        ? closedAddress.port
+        : 0;
+    await new Promise<void>((resolve) => closed.close(() => resolve()));
+    const workDir = tempDir();
+    const binary = join(workDir, "s3270");
+    writeFileSync(binary, "pinned");
+    const sha = createHash("sha256").update("pinned").digest("hex");
+    const open = (p: number) =>
+      S3270Session.open(
+        {
+          binaryPath: binary,
+          binarySha256: sha,
+          settings: { ...TLS, host: "127.0.0.1", port: p },
+          workDir,
+          spawnProcess: fakeS3270(() => [
+            "data: Connection failed:",
+            "L U U N N 2 24 80 0 0 0x0 0.000",
+            "error",
+          ]),
+        },
+        1_000,
+      );
+    try {
+      await expect(open(port)).rejects.toMatchObject({
+        code: "TERMINAL_TLS_FAILED",
+      });
+      await expect(open(closedPort)).rejects.toMatchObject({
+        code: "TERMINAL_CONNECT_FAILED",
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   test("an s3270 that stops answering ends the session", async () => {

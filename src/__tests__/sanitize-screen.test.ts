@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { TerminalDeskError } from "../errors.js";
 import {
   hostAllowed,
+  isTlsServerName,
   ownerHostCheck,
   parseAllowedHosts,
   parseHostEntry,
@@ -209,6 +210,14 @@ describe("screen targets", () => {
     expect(fieldAt(wrapped, 1, 2)?.col).toBe(2);
   });
 
+  test("maskSecrets masks a secret that wraps onto the next row", () => {
+    expect(maskSecrets(["login ok pw=hunt", "er2 done"], ["hunter2"])).toEqual([
+      "login ok pw=****",
+      "*** done",
+    ]);
+    expect(maskSecrets(["aa", "aa"], ["aaa"])).toEqual(["**", "**"]);
+  });
+
   test("maskSecrets keeps line widths", () => {
     expect(maskSecrets(["pw=hunter2 ok"], ["hunter2"])).toEqual([
       "pw=******* ok",
@@ -238,6 +247,29 @@ describe("the owner's host allow-list (TM7)", () => {
     expect(parseHostEntry("bad host")).toBeUndefined();
     expect(parseHostEntry("")).toBeUndefined();
     expect(parseAllowedHosts(undefined)).toEqual([]);
+  });
+
+  test("isTlsServerName accepts host names and IP addresses only (TM2)", () => {
+    for (const ok of [
+      "mainframe.example.com",
+      "p607-tk4.local",
+      "host.",
+      "10.1.2.3",
+      "::1",
+    ])
+      expect(isTlsServerName(ok)).toBe(true);
+    for (const bad of [
+      "",
+      "any",
+      "Any",
+      "DNS:x",
+      "IP:1.2.3.4",
+      "a b",
+      "-x.com",
+      `${"x".repeat(64)}.com`,
+      "x".repeat(254),
+    ])
+      expect(isTlsServerName(bad)).toBe(false);
   });
 
   test("matches exact names, wildcard subdomains and ports", () => {

@@ -120,6 +120,7 @@ export function realOpeners(
               {
                 binaryPath: pin.path,
                 binarySha256: pin.sha256,
+                tlsMinProtocol: pin.tlsMinProtocol,
                 settings,
                 workDir: sessionDir,
               },

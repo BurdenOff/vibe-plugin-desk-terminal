@@ -223,18 +223,36 @@ export function screenText(snapshot: ScreenSnapshot): string {
   return snapshot.lines.map((line) => line.replace(/\s+$/, "")).join("\n");
 }
 
-/** Replace every occurrence of a typed secret in screen lines (VT echo, TM1). Lines keep their width. */
+/**
+ * Replace every occurrence of a typed secret in screen lines (VT echo, TM1).
+ * Lines keep their width. The lines are searched as one run, so a secret that
+ * wraps past the right margin onto the next row is masked too.
+ */
 export function maskSecrets(
   lines: string[],
   secrets: readonly string[],
 ): string[] {
-  if (secrets.length === 0) return lines;
-  return lines.map((line) => {
-    let out = line;
-    for (const secret of secrets) {
-      if (secret.length > 0)
-        out = out.split(secret).join("*".repeat(secret.length));
+  const real = secrets.filter((secret) => secret.length > 0);
+  if (real.length === 0) return lines;
+  const joined = lines.join("");
+  const hidden = new Uint8Array(joined.length);
+  for (const secret of real) {
+    for (
+      let at = joined.indexOf(secret);
+      at >= 0;
+      at = joined.indexOf(secret, at + 1)
+    ) {
+      hidden.fill(1, at, at + secret.length);
     }
-    return out;
-  });
+  }
+  const out: string[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    let masked = "";
+    for (let i = 0; i < line.length; i++)
+      masked += hidden[offset + i] === 1 ? "*" : line[i];
+    out.push(masked);
+    offset += line.length;
+  }
+  return out;
 }

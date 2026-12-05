@@ -10,6 +10,8 @@
  * compared without letter case and without a trailing dot; an IP address
  * must match exactly.
  */
+import { isIP } from "node:net";
+
 import type { TerminalHost, TerminalHostCheck } from "./backend.js";
 
 interface Entry {
@@ -87,4 +89,19 @@ export function ownerHostCheck(
   if (value === undefined || value.trim().length === 0) return undefined;
   const entries = parseAllowedHosts(value);
   return (target) => hostAllowed(entries, target);
+}
+
+const HOST_LABEL = "[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?";
+const HOST_NAME = new RegExp(`^${HOST_LABEL}(?:\\.${HOST_LABEL})*\\.?$`);
+
+/**
+ * Whether a TLS server name is a plain host name or IP address (document 30
+ * TM2). `s3270 -accepthostname` gives `any` and the `DNS:` and `IP:`
+ * prefixes a meaning of their own (`any` skips the name check), so those, and
+ * anything else that is not a host name or an IP address, are refused.
+ */
+export function isTlsServerName(value: string): boolean {
+  if (value.length === 0 || value.length > 253) return false;
+  if (value.toLowerCase() === "any") return false;
+  return isIP(value) !== 0 || HOST_NAME.test(value);
 }

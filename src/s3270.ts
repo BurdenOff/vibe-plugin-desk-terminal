@@ -18,6 +18,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 
 import type {
@@ -101,6 +102,47 @@ export function s3270HostString(settings: RobotCredentialTerminal): string {
       ? `[${settings.host}]`
       : settings.host;
   return `${isPlaintext(settings) ? "" : "L:"}${host}:${settings.port}`;
+}
+
+/** Printable ASCII only, with runs of space folded: what a failure detail may carry. */
+function readableText(text: string): string {
+  return text
+    .replace(/[^\x20-\x7e]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Whether a connect failure names its reason. `s3270` 4.1 prints only
+ * "Connection failed:" for a refused port and a refused certificate alike;
+ * later builds name the reason ("Connection refused", "TLS: ...").
+ */
+function hasFailureReason(text: string): boolean {
+  return text.replace(/^Connection failed:?/i, "").trim().length > 0;
+}
+
+/**
+ * Whether a plain TCP connection to the host opens (and is closed at once).
+ * Used only when `s3270` gives no reason for a failed TLS connect, to tell a
+ * host that refused the TLS handshake or certificate from one that is not
+ * listening. Nothing is sent on the connection.
+ */
+function defaultTcpReachable(
+  host: string,
+  port: number,
+  timeoutMs: number,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = netConnect({ host, port });
+    const done = (reachable: boolean) => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(reachable);
+    };
+    const timer = setTimeout(() => done(false), timeoutMs);
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
 }
 
 interface CommandResult {
@@ -204,8 +246,19 @@ export interface S3270SessionOptions {
   settings: RobotCredentialTerminal;
   /** A private folder for the session's HOME and CA file; removed on close. */
   workDir: string;
+  /**
+   * Whether this build takes `-tlsminprotocol` (default true). Builds before
+   * suite3270 4.2 do not; they rely on OpenSSL 3 refusing TLS before 1.2.
+   */
+  tlsMinProtocol?: boolean;
   /** How long one s3270 action may take before the session is ended (default 30 seconds). */
   commandTimeoutMs?: number;
+  /** Replaces the plain TCP reachability probe. Tests only. */
+  tcpReachable?: (
+    host: string,
+    port: number,
+    timeoutMs: number,
+  ) => Promise<boolean>;
   /** Replaces `spawn`. Tests only. */
   spawnProcess?: (
     command: string,
@@ -229,6 +282,11 @@ export class S3270Session implements TerminalSession {
   private cursor = { row: 1, col: 1 };
   private connected = false;
   private readonly commandTimeoutMs: number;
+  private readonly tcpReachable: (
+    host: string,
+    port: number,
+    timeoutMs: number,
+  ) => Promise<boolean>;
 
   private constructor(
     options: S3270SessionOptions,
@@ -238,6 +296,7 @@ export class S3270Session implements TerminalSession {
     this.workDir = options.workDir;
     this.process = child;
     this.commandTimeoutMs = options.commandTimeoutMs ?? 30_000;
+    this.tcpReachable = options.tcpReachable ?? defaultTcpReachable;
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => this.onOutput(chunk));
     // s3270 writes diagnostics to stderr; they are not screen text and never logged here.
@@ -285,7 +344,9 @@ export class S3270Session implements TerminalSession {
       String(Math.max(1, Math.ceil(timeoutMs / 1000))),
     );
     if (!isPlaintext(options.settings)) {
-      args.push("-verifycert", "-tlsminprotocol", "TLS1_2");
+      args.push("-verifycert");
+      if (options.tlsMinProtocol !== false)
+        args.push("-tlsminprotocol", "TLS1_2");
       if (options.settings.tls?.caCertificatePem) {
         const caFile = join(home, "ca.pem");
         writeFileSync(caFile, options.settings.tls.caCertificatePem, {
@@ -329,16 +390,25 @@ export class S3270Session implements TerminalSession {
         timeoutMs + 5_000,
       );
       if (!result.ok || !this.connected) {
-        const text = result.data.join(" ");
+        const text = readableText(result.data.join(" "));
         const tls =
           !isPlaintext(this.settings) &&
-          /SSL|TLS|certificate|verify|handshake/i.test(text);
+          (/SSL|TLS|certificate|verify|handshake/i.test(text) ||
+            (!this.ended &&
+              !hasFailureReason(text) &&
+              (await this.tcpReachable(
+                this.settings.host,
+                this.settings.port,
+                5_000,
+              ))));
         throw new TerminalDeskError(
           tls ? "TERMINAL_TLS_FAILED" : "TERMINAL_CONNECT_FAILED",
           tls
             ? "The robot could not open a secure connection to the host"
             : "The robot could not reach the host",
-          { cause: stripControls(text).slice(0, 200) },
+          this.ended
+            ? { reason: "s3270_exited" }
+            : { cause: text.slice(0, 200) },
         );
       }
       // Give the host a moment to paint its first screen; a timeout here is not an error.
@@ -501,7 +571,11 @@ export class S3270Session implements TerminalSession {
       this.readStatus(status);
       current.resolve({
         ok: line === "ok",
-        data: current.lines.map((l) => l.replace(/^data: ?/, "")),
+        // Only `data:` lines are answers; s3270 4.1 can print a stray line of
+        // unreadable bytes after "Connection failed:", which is dropped here.
+        data: current.lines
+          .filter((l) => l.startsWith("data:"))
+          .map((l) => l.replace(/^data: ?/, "")),
         status,
       });
       return;

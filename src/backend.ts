@@ -43,6 +43,7 @@ import {
   TerminalDeskError,
   type TerminalDeskCode,
 } from "./errors.js";
+import { isTlsServerName } from "./hosts.js";
 import { hasControls } from "./sanitize.js";
 import {
   maskSecrets,
@@ -367,6 +368,17 @@ export class TerminalDeskBackend {
       );
     }
     const settings = parsed.value;
+    const serverName = settings.tls?.serverName;
+    if (serverName !== undefined && !isTlsServerName(serverName)) {
+      // `s3270 -accepthostname` reads `any` as "skip the name check" and
+      // `DNS:`/`IP:` as prefixes, so only a plain host name or IP address
+      // is accepted: certificate verification can never be turned off (TM2).
+      throw new TerminalDeskError(
+        "UNSUPPORTED_ON_DESK",
+        "The connection's TLS server name is not a host name",
+        { reason: "CONNECTION_SETTINGS", issues: "tls.serverName" },
+      );
+    }
     if (!this.protocols().includes(settings.protocol)) {
       throw new TerminalDeskError(
         "UNSUPPORTED_ON_DESK",
@@ -618,7 +630,8 @@ export class TerminalDeskBackend {
     target: TerminalTarget,
     secret: boolean,
   ): Promise<void> {
-    const snapshot = await entry.session.snapshot();
+    // Resolved on the masked screen, so a target can never find an echoed secret.
+    const snapshot = await this.masked(entry);
     const resolved = resolveTarget(snapshot, target);
     if (!snapshot.formatted) {
       if ("position" in target && target.position.row !== snapshot.cursor.row) {
@@ -660,7 +673,8 @@ export class TerminalDeskBackend {
     action: Extract<TerminalAction, { type: "terminal.secret_fill" }>,
     context: TerminalActContext,
   ): Promise<void> {
-    const before = await entry.session.snapshot();
+    // Checked on the masked screen: an echoed secret never satisfies expectedScreen.
+    const before = await this.masked(entry);
     if (!screenHasText(before, action.expectedScreen)) {
       throw new TerminalDeskError(
         "TERMINAL_SECRET_FIELD_MISMATCH",

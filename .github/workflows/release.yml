@@ -24,15 +24,19 @@
 # version, verifies the tarball digest, tags the commit and creates the GitHub
 # Release.
 #
-# First publish. npm accepts a trusted-publisher registration only for a
-# package that exists, and CI holds no npm token. Until the repository
-# variable NPM_PUBLISH_ENABLED is `true`, every run is a dry run: it builds,
-# signs and packs the tarball (artifact of the build job) and publishes
-# nothing. The npm owner publishes that tarball once from an owner session and
-# registers the trusted publisher:
-#   npm trust github @vibecontrols/vibe-plugin-desk-terminal --file release.yml --repo Algoshred/vibe-plugin-desk-terminal --allow-publish --yes
-# then sets NPM_PUBLISH_ENABLED=true and dispatches this workflow within two
-# days (a registration expires unless a publish from this file succeeds).
+# Publishing switches (repository variables):
+# - NPM_PUBLISH_ENABLED: until it is `true`, every run is a dry run: it
+#   builds, signs and packs the tarball (artifact of the build job) and
+#   publishes nothing.
+# - NPM_AUTH_MODE: `oidc` (the default, npm trusted publishing, no npm token)
+#   or `token`. npm accepts a trusted-publisher registration only for a
+#   package that exists, so the first versions publish with `token`, which
+#   passes the org secret NPM_TOKEN to the hosted publish job only, as
+#   vibe-plugin-desk-x11 did for its first publish. Then a maintainer with an
+#   npm session on the @vibecontrols scope registers the trusted publisher:
+#     npm trust github @vibecontrols/vibe-plugin-desk-terminal --file release.yml --repo Algoshred/vibe-plugin-desk-terminal --allow-publish --yes
+#   and deletes NPM_AUTH_MODE (back to oidc) within two days, so a publish
+#   from this file keeps the registration from expiring.
 # Renaming this file breaks publishing until the registration is changed.
 # package.json "repository" must stay at
 # git+https://github.com/Algoshred/vibe-plugin-desk-terminal.git.
@@ -83,11 +87,19 @@ jobs:
       package-name: '@vibecontrols/${{ github.event.repository.name }}'
       version: ${{ inputs.version || '' }}
       dist-tag: ${{ inputs.dist-tag || 'preview' }}
+      # oidc unless the repository variable NPM_AUTH_MODE is `token` (first publish, see above).
+      auth-mode: ${{ vars.NPM_AUTH_MODE == 'token' && 'token' || 'oidc' }}
+      # A private source repository: npm rejects --provenance (E422).
+      provenance: false
       verify-command: ./node_modules/.bin/boff sanity --force
-      # Dry run until the first publish and the trusted-publisher registration exist (see above).
+      # Dry run until the repository variable NPM_PUBLISH_ENABLED is `true` (see above).
       dry-run: ${{ vars.NPM_PUBLISH_ENABLED != 'true' }}
       signing-key-id: ${{ vars.VIBE_PLUGIN_SIGNING_KEY_ID || '' }}
     secrets:
+      # Only in token mode; under oidc no npm write token reaches the workflow.
+      NPM_TOKEN: ${{ vars.NPM_AUTH_MODE == 'token' && secrets.NPM_TOKEN || '' }}
+      # The build job's install reads with this, so the write token is used only by the publish job.
+      NPM_READ_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
       PLUGIN_SIGNING_KEY: ${{ secrets.VIBE_PLUGIN_SIGNING_KEY }}
 
   finalize:
