@@ -1,0 +1,240 @@
+/**
+ * The screen model every terminal session reports, and how terminal targets
+ * resolve against it (fluidgrids-specs `rpa-phase6-v1.schema.json`
+ * `$defs/terminalTarget`; RPA plan package P6-07).
+ *
+ * Rows and columns are 1-based, as in the contract. A 3270 or 5250 screen is
+ * "formatted": it has fields, and each field is protected or an input field,
+ * displayed or non-display. A VT screen has no fields. Screen text is already
+ * sanitised (`stripControls`) and has every non-display field blanked when it
+ * reaches this module, so nothing here can leak a hidden value.
+ */
+import type {
+  TerminalPosition,
+  TerminalScreenText,
+  TerminalTarget,
+} from "@burdenoff/ui-engine/terminal";
+
+import { TerminalDeskError } from "./errors.js";
+
+/** One 3270 or 5250 field. `row` and `col` name its first data position (after the attribute). */
+export interface ScreenField {
+  row: number;
+  col: number;
+  length: number;
+  /** Output only: the host's text, which cannot be typed over. */
+  protected: boolean;
+  /** Non-display (3270 zero intensity, 5250 ND attribute): its content is never shown or read. */
+  hidden: boolean;
+}
+
+/** What a session reports about its screen. */
+export interface ScreenSnapshot {
+  rows: number;
+  cols: number;
+  cursor: { row: number; col: number };
+  /** One string per row, exactly `cols` characters, controls stripped and hidden fields blanked. */
+  lines: string[];
+  /** Fields in reading order. Empty for a VT screen. */
+  fields: ScreenField[];
+  /** True for 3270 and 5250 (block mode), false for VT. */
+  formatted: boolean;
+}
+
+/** Where a target points: a screen position, and the field there, if any. */
+export interface ResolvedTarget {
+  row: number;
+  col: number;
+  /** How many characters a read covers from the position. */
+  length: number;
+  field?: ScreenField;
+}
+
+/** The buffer offset (0-based) of a 1-based position. */
+function offsetOf(snapshot: ScreenSnapshot, row: number, col: number): number {
+  return (row - 1) * snapshot.cols + (col - 1);
+}
+
+function positionOf(
+  snapshot: ScreenSnapshot,
+  offset: number,
+): { row: number; col: number } {
+  return {
+    row: Math.floor(offset / snapshot.cols) + 1,
+    col: (offset % snapshot.cols) + 1,
+  };
+}
+
+/** The whole screen as one string, row after row. */
+function bufferOf(snapshot: ScreenSnapshot): string {
+  return snapshot.lines.join("");
+}
+
+function inScreen(
+  snapshot: ScreenSnapshot,
+  position: TerminalPosition,
+): boolean {
+  return position.row <= snapshot.rows && position.col <= snapshot.cols;
+}
+
+/** The text covered by a position: `length` characters from it, or to the end of its row. Wraps rows. */
+export function textAt(
+  snapshot: ScreenSnapshot,
+  position: TerminalPosition,
+): string {
+  if (!inScreen(snapshot, position)) return "";
+  const start = offsetOf(snapshot, position.row, position.col);
+  const length = position.length ?? snapshot.cols - position.col + 1;
+  return bufferOf(snapshot).slice(start, start + length);
+}
+
+/** Where a text first appears on the screen (or inside a region), as a buffer offset; -1 when absent. */
+function findText(snapshot: ScreenSnapshot, text: TerminalScreenText): number {
+  if (text.region) {
+    if (!inScreen(snapshot, text.region)) return -1;
+    const found = textAt(snapshot, text.region).indexOf(text.equals);
+    return found < 0
+      ? -1
+      : offsetOf(snapshot, text.region.row, text.region.col) + found;
+  }
+  return bufferOf(snapshot).indexOf(text.equals);
+}
+
+/** Whether a text is on the screen (or inside its region). */
+export function screenHasText(
+  snapshot: ScreenSnapshot,
+  text: TerminalScreenText,
+): boolean {
+  return findText(snapshot, text) >= 0;
+}
+
+/** The field that holds a position (its data area), if any. */
+export function fieldAt(
+  snapshot: ScreenSnapshot,
+  row: number,
+  col: number,
+): ScreenField | undefined {
+  const offset = offsetOf(snapshot, row, col);
+  const size = snapshot.rows * snapshot.cols;
+  return snapshot.fields.find((field) => {
+    const start = offsetOf(snapshot, field.row, field.col);
+    const end = start + field.length;
+    // A field may wrap past the last position back to the first.
+    return end <= size
+      ? offset >= start && offset < end
+      : offset >= start || offset < end - size;
+  });
+}
+
+function notFound(reason: string, message: string): TerminalDeskError {
+  return new TerminalDeskError("TARGET_NOT_FOUND", message, { reason });
+}
+
+/**
+ * Resolve a terminal target on a snapshot. A position resolves anywhere on
+ * the screen; a field locator needs a formatted screen and names an input
+ * field; a text target resolves to where the text starts.
+ */
+export function resolveTarget(
+  snapshot: ScreenSnapshot,
+  target: TerminalTarget,
+): ResolvedTarget {
+  if ("position" in target) {
+    const { position } = target;
+    if (!inScreen(snapshot, position)) {
+      throw notFound("OUTSIDE_SCREEN", "The position is outside the screen");
+    }
+    const field = fieldAt(snapshot, position.row, position.col);
+    return {
+      row: position.row,
+      col: position.col,
+      length: position.length ?? snapshot.cols - position.col + 1,
+      ...(field ? { field } : {}),
+    };
+  }
+  if ("field" in target) {
+    if (!snapshot.formatted) {
+      throw new TerminalDeskError(
+        "UNSUPPORTED_ON_DESK",
+        "A VT screen has no fields; use a position or text target",
+        { reason: "VT_HAS_NO_FIELDS" },
+      );
+    }
+    const field = findInputField(snapshot, target.field);
+    return { row: field.row, col: field.col, length: field.length, field };
+  }
+  const offset = findText(snapshot, target.text);
+  if (offset < 0)
+    throw notFound("TEXT_NOT_ON_SCREEN", "The text is not on the screen");
+  const { row, col } = positionOf(snapshot, offset);
+  const field = fieldAt(snapshot, row, col);
+  return {
+    row,
+    col,
+    length: target.text.equals.length,
+    ...(field ? { field } : {}),
+  };
+}
+
+function findInputField(
+  snapshot: ScreenSnapshot,
+  locator:
+    { at: TerminalPosition } | { afterLabel: string; occurrence?: number },
+): ScreenField {
+  const inputs = snapshot.fields.filter((field) => !field.protected);
+  if ("at" in locator) {
+    const field = inputs.find(
+      (f) => f.row === locator.at.row && f.col === locator.at.col,
+    );
+    if (!field)
+      throw notFound(
+        "NO_INPUT_FIELD_AT",
+        "No input field starts at that position",
+      );
+    return field;
+  }
+  const labelOffset = bufferOf(snapshot).indexOf(locator.afterLabel);
+  if (labelOffset < 0)
+    throw notFound("LABEL_NOT_ON_SCREEN", "The label is not on the screen");
+  const labelEnd = labelOffset + locator.afterLabel.length;
+  // The label must be host text, not something typed into an input field.
+  const labelPosition = positionOf(snapshot, labelOffset);
+  const labelField = fieldAt(snapshot, labelPosition.row, labelPosition.col);
+  if (labelField && !labelField.protected) {
+    throw notFound(
+      "LABEL_IN_INPUT_FIELD",
+      "The label text is inside an input field",
+    );
+  }
+  const after = inputs.filter(
+    (field) => offsetOf(snapshot, field.row, field.col) >= labelEnd,
+  );
+  const field = after[(locator.occurrence ?? 1) - 1];
+  if (!field)
+    throw notFound(
+      "NO_INPUT_FIELD_AFTER_LABEL",
+      "No such input field after the label",
+    );
+  return field;
+}
+
+/** The screen as text for a read: rows joined with newlines, trailing spaces kept off. */
+export function screenText(snapshot: ScreenSnapshot): string {
+  return snapshot.lines.map((line) => line.replace(/\s+$/, "")).join("\n");
+}
+
+/** Replace every occurrence of a typed secret in screen lines (VT echo, TM1). Lines keep their width. */
+export function maskSecrets(
+  lines: string[],
+  secrets: readonly string[],
+): string[] {
+  if (secrets.length === 0) return lines;
+  return lines.map((line) => {
+    let out = line;
+    for (const secret of secrets) {
+      if (secret.length > 0)
+        out = out.split(secret).join("*".repeat(secret.length));
+    }
+    return out;
+  });
+}

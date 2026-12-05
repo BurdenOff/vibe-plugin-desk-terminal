@@ -1,0 +1,84 @@
+/**
+ * VT over plain telnet. Only a connection that allows plaintext reaches this
+ * module (document 30 TM2): the backend refuses the rest with
+ * `TERMINAL_PLAINTEXT_NOT_ALLOWED` first.
+ */
+import type { Socket } from "node:net";
+import type { TLSSocket } from "node:tls";
+
+import type { RobotCredentialTerminal } from "@burdenoff/ui-engine/terminal";
+
+import {
+  OPT_BINARY,
+  OPT_ECHO,
+  OPT_NAWS,
+  OPT_SGA,
+  OPT_TTYPE,
+  TelnetParser,
+  telnetEncode,
+} from "./telnet.js";
+import { openStream, type OpenStreamOptions } from "./transport.js";
+import type { VtChannel } from "./vt.js";
+
+export interface OpenTelnetVtOptions {
+  settings: RobotCredentialTerminal;
+  term: string;
+  cols: number;
+  rows: number;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  /** Replaces the TCP connect. Tests only. */
+  connectTcp?: OpenStreamOptions["connectTcp"];
+}
+
+export async function openTelnetVt(
+  options: OpenTelnetVtOptions,
+): Promise<VtChannel> {
+  const socket = await openStream({
+    settings: options.settings,
+    timeoutMs: options.timeoutMs,
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.connectTcp ? { connectTcp: options.connectTcp } : {}),
+  });
+  return telnetChannel(socket, options);
+}
+
+function telnetChannel(
+  socket: Socket | TLSSocket,
+  options: OpenTelnetVtOptions,
+): VtChannel {
+  const decoder = new TextDecoder("utf-8");
+  const listeners: Array<(text: string) => void> = [];
+  const parser = new TelnetParser(
+    {
+      will: [OPT_TTYPE, OPT_NAWS, OPT_BINARY],
+      do: [OPT_ECHO, OPT_SGA, OPT_BINARY],
+      terminalType: options.term,
+      windowSize: { cols: options.cols, rows: options.rows },
+    },
+    (bytes) => {
+      const text = decoder.decode(bytes, { stream: true });
+      for (const listener of listeners) listener(text);
+    },
+  );
+  // A reset after the connection opened ends the session (the close listener fires).
+  socket.on("error", () => socket.destroy());
+  socket.on("data", (chunk: Buffer) => {
+    const reply = parser.push(chunk);
+    if (reply.length > 0) socket.write(reply);
+  });
+  return {
+    write: (data) => {
+      socket.write(telnetEncode(new TextEncoder().encode(data), false));
+    },
+    onData: (listener) => {
+      listeners.push(listener);
+    },
+    onClose: (listener) => {
+      socket.on("close", listener);
+    },
+    close: () => {
+      socket.destroy();
+    },
+  };
+}

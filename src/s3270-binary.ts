@@ -1,0 +1,124 @@
+/**
+ * Finding and pinning the `s3270` binary (document 30 TM4 and TM8).
+ *
+ * The plugin does not ship `s3270`: it uses the operating system's package
+ * (`apt install s3270` on Ubuntu and Debian), and only a binary whose SHA-256
+ * is pinned may run. The pins below are the `/usr/bin/s3270` of the Ubuntu
+ * packages, taken from the Launchpad-published `.deb` files (their SHA-256
+ * checked against Launchpad's record). A machine owner may pin another build
+ * locally with `vibe config --set desk-terminal.s3270-sha256=<hex>[,<hex>]`;
+ * the agent config is owner-only, so a remote caller cannot add a pin.
+ *
+ * The verified bytes are copied into the plugin's own data folder
+ * (`bin/s3270-<sha256>`, mode 0700) and that copy is what runs, so the binary
+ * cannot change between the check and the start. Without a pinned binary the
+ * plugin does not offer `tn3270`.
+ */
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+
+/** SHA-256 of `/usr/bin/s3270` in published Ubuntu packages. */
+export const KNOWN_S3270_SHA256: Readonly<Record<string, string>> = {
+  "2a74373b76d9703d5713ff5ff5e92bb1e2476cc03de94f5653d127981aa526ed":
+    "Ubuntu 24.04 noble s3270 4.1ga10-1.1build2 amd64",
+  df454b4a382219814dc30837d7cf781427d56f9d5170f6dee54e781f4afe2953:
+    "Ubuntu 24.04 noble s3270 4.1ga10-1.1build2 arm64",
+  "8e489f271169075a4c97c9fd002cecc0fc2adaff287e3339ba121fa7e6e808e5":
+    "Ubuntu 26.04 resolute s3270 4.3ga10-5build1 amd64",
+  e5ce27883a7bf85db1fb598194c5f53e697cc12332b2854332c41b738e7d255a:
+    "Ubuntu 26.04 resolute s3270 4.3ga10-5build1 arm64",
+};
+
+/** Where `s3270` is looked for when the machine owner sets no path. */
+export const DEFAULT_S3270_PATHS = [
+  "/usr/bin/s3270",
+  "/usr/local/bin/s3270",
+  "/opt/homebrew/bin/s3270",
+];
+
+export interface S3270Pin {
+  /** The pinned copy that runs. */
+  path: string;
+  sha256: string;
+  /** Which pin matched: a known package, or the machine owner's own pin. */
+  source: string;
+}
+
+export interface FindS3270Options {
+  /** The owner's `desk-terminal.s3270` setting: an absolute path. */
+  configuredPath?: string;
+  /** The owner's `desk-terminal.s3270-sha256` setting: comma-separated hex sums. */
+  ownerPins?: string;
+  /** The plugin's data folder; the verified copy goes under `bin/`. */
+  dataDir: string;
+  /** Replaces the file reads. Tests only. */
+  readFile?: (path: string) => Uint8Array;
+  exists?: (path: string) => boolean;
+}
+
+export type FindS3270Result =
+  { ok: true; pin: S3270Pin } | { ok: false; reason: string };
+
+/** Parse the owner's pins: 64 hex characters each, anything else ignored. */
+export function parseOwnerPins(value: string | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map((pin) => pin.trim().toLowerCase())
+    .filter((pin) => /^[0-9a-f]{64}$/.test(pin));
+}
+
+/** Find `s3270`, check its SHA-256 against the pins, and copy it into the data folder. */
+export function findPinnedS3270(options: FindS3270Options): FindS3270Result {
+  const read = options.readFile ?? ((path: string) => readFileSync(path));
+  const exists = options.exists ?? existsSync;
+  if (
+    options.configuredPath !== undefined &&
+    !options.configuredPath.startsWith("/") &&
+    !/^[A-Za-z]:\\/.test(options.configuredPath)
+  ) {
+    return {
+      ok: false,
+      reason: "desk-terminal.s3270 must be an absolute path",
+    };
+  }
+  const candidates =
+    options.configuredPath !== undefined
+      ? [options.configuredPath]
+      : DEFAULT_S3270_PATHS;
+  const source = candidates.find((path) => exists(path));
+  if (source === undefined)
+    return { ok: false, reason: "s3270 is not installed (apt install s3270)" };
+  const bytes = read(source);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const owner = parseOwnerPins(options.ownerPins);
+  const known = KNOWN_S3270_SHA256[sha256];
+  const pinSource =
+    known ?? (owner.includes(sha256) ? "machine owner pin" : undefined);
+  if (pinSource === undefined) {
+    return {
+      ok: false,
+      reason: `the s3270 at ${source} is not a pinned build (sha256 ${sha256})`,
+    };
+  }
+  const binDir = join(options.dataDir, "bin");
+  const target = join(binDir, `s3270-${sha256}`);
+  if (
+    !exists(target) ||
+    createHash("sha256").update(read(target)).digest("hex") !== sha256
+  ) {
+    mkdirSync(binDir, { recursive: true, mode: 0o700 });
+    const temp = `${target}.${process.pid}.tmp`;
+    writeFileSync(temp, bytes, { mode: 0o700 });
+    renameSync(temp, target);
+  }
+  chmodSync(target, 0o700);
+  return { ok: true, pin: { path: target, sha256, source: pinSource } };
+}
