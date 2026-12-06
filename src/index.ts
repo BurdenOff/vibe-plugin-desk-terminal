@@ -237,7 +237,7 @@ export function createDeskTerminalPlugin(
         backend = created;
         watcher = setInterval(() => {
           if (
-            created.openSessions > 0 &&
+            created.openSessions + created.openingSessions > 0 &&
             manager()?.killSwitchEngaged === true
           ) {
             log.warn("kill switch engaged: closing every terminal session");

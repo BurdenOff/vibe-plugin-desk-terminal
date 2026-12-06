@@ -22,7 +22,9 @@
  * - Step text with a control character is refused (TM4); screen text is read
  *   with control characters removed (TM5).
  * - A session closes on `disconnect`, when its action is cancelled, on the
- *   kill switch, after the idle timeout and when the plugin stops (TM6).
+ *   kill switch, after the idle timeout and when the plugin stops (TM6). The
+ *   same events end a connect that is still opening: every connect is tracked
+ *   from its start, and one that was ended never hands out its session.
  */
 import {
   checkTerminalActionForDesk,
@@ -62,6 +64,13 @@ export const TERMINAL_DESK_CONTRACT_VERSION = 3;
 
 /** Default connect timeout when the step sets none. */
 export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+
+/**
+ * How long a disconnect, a replacing connect, the kill switch or a stop waits
+ * for a connect it ended. The connect closes its own session however late it
+ * finishes, so this only bounds the wait on an opener that ignores its signal.
+ */
+const ENDED_CONNECT_WAIT_MS = 5_000;
 
 /** The host a terminal connection reaches, as the policy hooks see it. */
 export interface TerminalHost {
@@ -187,6 +196,8 @@ export interface TerminalDeskBackendOptions {
   hostCheck?: TerminalHostCheck;
   /** Whether the machine's kill switch is engaged; checked before each action. */
   killSwitchEngaged?: () => boolean;
+  /** Replaces the bound on waiting for a connect that was ended. Tests only. */
+  endedConnectWaitMs?: number;
   /** Replaces timers. Tests only. */
   setTimer?: (callback: () => void, ms: number) => { cancel(): void };
   /** Called for each session that opens or closes. Never given screen text or secrets. */
@@ -216,6 +227,16 @@ interface Entry {
   queue: Promise<unknown>;
 }
 
+/** A `terminal.connect` in flight, from its start until its first screen is read. */
+interface ConnectAttempt {
+  key: string;
+  controller: AbortController;
+  /** Why the attempt was ended, once it was. */
+  ended: TerminalCloseReason | null;
+  /** Resolves when the attempt is over and holds no untracked session. */
+  settled: Promise<void>;
+}
+
 /** The caller key: printable, 1 to 200 characters. */
 const SESSION_KEY_PATTERN = /^[\x21-\x7e]{1,200}$/;
 /** An SSH user name: 1 to 128 characters, no white space and no control character. */
@@ -237,6 +258,7 @@ function defaultTimer(callback: () => void, ms: number): { cancel(): void } {
 
 export class TerminalDeskBackend {
   private readonly sessions = new Map<string, Entry>();
+  private readonly attempts = new Set<ConnectAttempt>();
   private readonly setTimer: (
     callback: () => void,
     ms: number,
@@ -269,15 +291,15 @@ export class TerminalDeskBackend {
     return this.sessions.size;
   }
 
+  /** How many connects are still opening. */
+  get openingSessions(): number {
+    return this.attempts.size;
+  }
+
   /** Run one terminal action. Never throws: failures are results with a desk code. */
   async act(request: TerminalActRequest): Promise<TerminalActResult> {
     try {
-      if (this.stopped)
-        throw new TerminalDeskError(
-          "DESK_UNAVAILABLE",
-          "The terminal desk is stopping",
-          { reason: "stopped" },
-        );
+      if (this.stopped) throw stoppedRefusal();
       if (
         typeof request.sessionKey !== "string" ||
         !SESSION_KEY_PATTERN.test(request.sessionKey)
@@ -307,10 +329,7 @@ export class TerminalDeskBackend {
         });
       if (this.options.killSwitchEngaged?.()) {
         await this.closeAll("kill_switch");
-        throw new TerminalDeskError(
-          "KILL_SWITCH",
-          "The kill switch is engaged on this machine",
-        );
+        throw killSwitchRefusal();
       }
       if (action.type === "terminal.connect")
         return await this.connect(request.sessionKey, action, request.context);
@@ -320,10 +339,14 @@ export class TerminalDeskBackend {
     }
   }
 
-  /** Close every session (the kill switch, or the plugin stopping). */
+  /** Close every session and end every connect in flight (the kill switch, or the plugin stopping). */
   async closeAll(reason: TerminalCloseReason): Promise<void> {
-    const keys = [...this.sessions.keys()];
-    await Promise.all(keys.map((key) => this.closeSession(key, reason)));
+    await Promise.all([
+      this.endAttempts([...this.attempts], reason),
+      ...[...this.sessions].map(([key, entry]) =>
+        this.closeSession(key, entry, reason),
+      ),
+    ]);
   }
 
   /** Stop: close every session and refuse new actions. */
@@ -332,14 +355,83 @@ export class TerminalDeskBackend {
     await this.closeAll("shutdown");
   }
 
+  /**
+   * Run a connect as a tracked attempt. A newer connect for the same key ends
+   * the older ones before it does anything else, so at most one attempt per
+   * key can still hand out a session.
+   */
   private async connect(
     key: string,
     action: Extract<TerminalAction, { type: "terminal.connect" }>,
     context: TerminalActContext,
   ): Promise<TerminalActResult> {
-    const signal = context.signal ?? new AbortController().signal;
-    // A second connect for the same key replaces the first session.
-    if (this.sessions.has(key)) await this.closeSession(key, "replaced");
+    const earlier = this.attemptsFor(key);
+    const { promise: settled, resolve: settle } = Promise.withResolvers<void>();
+    const attempt: ConnectAttempt = {
+      key,
+      controller: new AbortController(),
+      ended: null,
+      settled,
+    };
+    this.attempts.add(attempt);
+    const onAbort = () => endAttempt(attempt, "cancelled");
+    if (context.signal?.aborted) onAbort();
+    else context.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const current = this.sessions.get(key);
+      await Promise.all([
+        this.endAttempts(earlier, "replaced"),
+        current ? this.closeSession(key, current, "replaced") : undefined,
+      ]);
+      return await this.openSession(attempt, action, context);
+    } catch (err) {
+      // An opener reports an abort in its own words; say why it was ended.
+      throw attempt.ended ? connectEnded(attempt.ended) : err;
+    } finally {
+      context.signal?.removeEventListener("abort", onAbort);
+      this.attempts.delete(attempt);
+      settle();
+    }
+  }
+
+  private attemptsFor(key: string): ConnectAttempt[] {
+    return [...this.attempts].filter((attempt) => attempt.key === key);
+  }
+
+  /** End connects in flight, and wait (bounded) until they have let go of their sessions. */
+  private async endAttempts(
+    attempts: ConnectAttempt[],
+    reason: TerminalCloseReason,
+  ): Promise<void> {
+    if (attempts.length === 0) return;
+    for (const attempt of attempts) endAttempt(attempt, reason);
+    const { promise: waited, resolve } = Promise.withResolvers<void>();
+    const timer = setTimeout(
+      resolve,
+      this.options.endedConnectWaitMs ?? ENDED_CONNECT_WAIT_MS,
+    );
+    await Promise.race([
+      Promise.all(attempts.map((attempt) => attempt.settled)),
+      waited,
+    ]);
+    clearTimeout(timer);
+  }
+
+  /** Refuse a connect that was ended, or that the kill switch now forbids. */
+  private checkAttempt(attempt: ConnectAttempt): void {
+    if (!attempt.ended && this.options.killSwitchEngaged?.())
+      endAttempt(attempt, "kill_switch");
+    if (attempt.ended) throw connectEnded(attempt.ended);
+  }
+
+  private async openSession(
+    attempt: ConnectAttempt,
+    action: Extract<TerminalAction, { type: "terminal.connect" }>,
+    context: TerminalActContext,
+  ): Promise<TerminalActResult> {
+    const { key } = attempt;
+    const signal = attempt.controller.signal;
+    this.checkAttempt(attempt);
     const connection = await context.resolveConnection(
       action.connectionRef,
       signal,
@@ -411,6 +503,7 @@ export class TerminalDeskBackend {
         );
       }
     }
+    this.checkAttempt(attempt);
     const timeoutMs = action.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     const session = await this.open(
       settings,
@@ -419,10 +512,14 @@ export class TerminalDeskBackend {
       signal,
       context,
     );
-    if (signal.aborted) {
-      await session.close();
-      throw cancelled();
+    try {
+      this.checkAttempt(attempt);
+    } catch (err) {
+      await closeQuietly(session);
+      throw err;
     }
+    // No await from the check above to the entry below: an attempt that was
+    // ended can never add its session.
     const idleSeconds =
       settings.idleTimeoutSeconds ?? TERMINAL_LIMITS.defaultIdleTimeoutSeconds;
     const entry: Entry = {
@@ -436,12 +533,28 @@ export class TerminalDeskBackend {
     this.sessions.set(key, entry);
     this.touch(key, entry);
     this.options.onEvent?.({ kind: "opened", protocol: settings.protocol });
-    return {
-      ok: true,
-      protocol: settings.protocol,
-      screen: await this.view(entry),
-      untrusted: true,
+    // Ending the attempt now closes the session at once: reading the first
+    // screen can take as long as the host lets it.
+    let closing: Promise<void> | undefined;
+    const closeNow = () => {
+      closing ??= this.closeSession(key, entry, attempt.ended ?? "host");
+      return closing;
     };
+    signal.addEventListener("abort", () => void closeNow(), { once: true });
+    try {
+      const screen = await this.view(entry);
+      this.checkAttempt(attempt);
+      return {
+        ok: true,
+        protocol: settings.protocol,
+        screen,
+        untrusted: true,
+      };
+    } catch (err) {
+      // A connect that fails leaves no session behind.
+      await closeNow();
+      throw err;
+    }
   }
 
   private async open(
@@ -514,6 +627,10 @@ export class TerminalDeskBackend {
     context: TerminalActContext,
   ): Promise<TerminalActResult> {
     const entry = this.sessions.get(key);
+    // A disconnect also ends a connect of this run that is still opening. The
+    // entry is read first, so a connect sent after the disconnect is kept.
+    if (action.type === "terminal.disconnect")
+      await this.endAttempts(this.attemptsFor(key), "disconnect");
     if (!entry) {
       if (action.type === "terminal.disconnect") return { ok: true };
       throw new TerminalDeskError(
@@ -537,15 +654,24 @@ export class TerminalDeskBackend {
     context: TerminalActContext,
   ): Promise<TerminalActResult> {
     const signal = context.signal;
-    const onAbort = () => void this.closeSession(key, "cancelled");
+    const onAbort = () => void this.closeSession(key, entry, "cancelled");
     if (signal?.aborted) {
-      await this.closeSession(key, "cancelled");
+      await this.closeSession(key, entry, "cancelled");
       throw cancelled();
+    }
+    if (this.sessions.get(key) !== entry) {
+      // Closed or replaced while this action waited its turn.
+      if (action.type === "terminal.disconnect") return { ok: true };
+      throw new TerminalDeskError(
+        "DESK_UNAVAILABLE",
+        "The terminal session was closed before this action ran",
+        { reason: "session_closed" },
+      );
     }
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
       if (entry.session.closed) {
-        await this.closeSession(key, "host");
+        await this.closeSession(key, entry, "host");
         throw new TerminalDeskError(
           "DESK_UNAVAILABLE",
           "The host ended the terminal session",
@@ -615,7 +741,7 @@ export class TerminalDeskBackend {
         return { ok: true };
       }
       case "terminal.disconnect":
-        await this.closeSession(key, "disconnect");
+        await this.closeSession(key, entry, "disconnect");
         return { ok: true };
       case "terminal.connect":
         // Routed to connect() before a session is looked up.
@@ -782,31 +908,85 @@ export class TerminalDeskBackend {
   private touch(key: string, entry: Entry): void {
     entry.timer?.cancel();
     entry.timer = this.setTimer(
-      () => void this.closeSession(key, "idle"),
+      () => void this.closeSession(key, entry, "idle"),
       entry.idleMs,
     );
   }
 
+  /** Close one session. A newer session under the same key is left alone. */
   private async closeSession(
     key: string,
+    entry: Entry,
     reason: TerminalCloseReason,
   ): Promise<void> {
-    const entry = this.sessions.get(key);
-    if (!entry) return;
+    if (this.sessions.get(key) !== entry) return;
     this.sessions.delete(key);
     entry.timer?.cancel();
     entry.secrets.length = 0;
-    try {
-      await entry.session.close();
-    } catch {
-      // The session is gone either way.
-    }
+    await closeQuietly(entry.session);
     this.options.onEvent?.({
       kind: "closed",
       protocol: entry.protocol,
       reason,
     });
   }
+}
+
+async function closeQuietly(session: TerminalSession): Promise<void> {
+  try {
+    await session.close();
+  } catch {
+    // The session is gone either way.
+  }
+}
+
+/** End a connect in flight. The first reason is kept. */
+function endAttempt(
+  attempt: ConnectAttempt,
+  reason: TerminalCloseReason,
+): void {
+  if (attempt.ended) return;
+  attempt.ended = reason;
+  attempt.controller.abort();
+}
+
+/** The refusal of a connect that was ended while it was opening. */
+function connectEnded(reason: TerminalCloseReason): TerminalDeskError {
+  switch (reason) {
+    case "kill_switch":
+      return killSwitchRefusal();
+    case "shutdown":
+      return stoppedRefusal();
+    case "replaced":
+      return new TerminalDeskError(
+        "DESK_UNAVAILABLE",
+        "A newer connect for this run replaced this one",
+        { reason: "replaced" },
+      );
+    default:
+      // The contract's code for a cancelled connect (desk-contract-v3 16.5);
+      // every other cancelled action is DESK_UNAVAILABLE.
+      return new TerminalDeskError(
+        "TERMINAL_CONNECT_FAILED",
+        "The connection was cancelled",
+        { reason: "cancelled" },
+      );
+  }
+}
+
+function killSwitchRefusal(): TerminalDeskError {
+  return new TerminalDeskError(
+    "KILL_SWITCH",
+    "The kill switch is engaged on this machine",
+  );
+}
+
+function stoppedRefusal(): TerminalDeskError {
+  return new TerminalDeskError(
+    "DESK_UNAVAILABLE",
+    "The terminal desk is stopping",
+    { reason: "stopped" },
+  );
 }
 
 function viewOf(snapshot: ScreenSnapshot): TerminalScreenView {
