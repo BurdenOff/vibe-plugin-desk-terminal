@@ -1,0 +1,234 @@
+/**
+ * VT sessions over SSH or telnet, emulated with `@xterm/headless` (decision
+ * D-P6-3; document 30 TM5).
+ *
+ * The host's data stream passes through `VtStreamFilter` first, so OSC
+ * (clipboard OSC 52, hyperlinks OSC 8, titles), DCS, SOS, PM and APC strings
+ * never reach the emulator; the emulator's own OSC and DCS handlers are also
+ * set to swallow everything, and it may only answer the host with a cursor
+ * position report or device attributes. Screen text is read from the
+ * emulator's buffer with control characters removed. Scrollback is capped at
+ * 10,000 lines.
+ */
+import { Terminal } from "@xterm/headless";
+import type {
+  TerminalKey,
+  TerminalProtocol,
+} from "@burdenoff/ui-engine/terminal";
+
+import { TerminalDeskError } from "./errors.js";
+import {
+  isAllowedEmulatorReply,
+  stripControls,
+  VtStreamFilter,
+} from "./sanitize.js";
+import type { ScreenSnapshot } from "./screen.js";
+import { ChangeSignal, type TerminalSession } from "./session.js";
+
+/** The byte channel under a VT session: an SSH shell channel or a telnet socket. */
+export interface VtChannel {
+  write(data: string): void;
+  /** Called with host output already decoded to text. */
+  onData(listener: (text: string) => void): void;
+  onClose(listener: () => void): void;
+  close(): void;
+}
+
+export const VT_SCROLLBACK_LINES = 10_000;
+
+/** What each key sends. Application cursor mode changes the arrow keys. */
+function keySequence(
+  key: TerminalKey,
+  applicationCursor: boolean,
+): string | undefined {
+  const cursor = (final: string) =>
+    applicationCursor ? `\u001bO${final}` : `\u001b[${final}`;
+  const table: Partial<Record<TerminalKey, string>> = {
+    ENTER: "\r",
+    TAB: "\t",
+    BACKTAB: "\u001b[Z",
+    HOME: "\u001b[H",
+    UP: cursor("A"),
+    DOWN: cursor("B"),
+    RIGHT: cursor("C"),
+    LEFT: cursor("D"),
+    CTRL_C: "\u0003",
+    CTRL_D: "\u0004",
+    PF1: "\u001bOP",
+    PF2: "\u001bOQ",
+    PF3: "\u001bOR",
+    PF4: "\u001bOS",
+    PF5: "\u001b[15~",
+    PF6: "\u001b[17~",
+    PF7: "\u001b[18~",
+    PF8: "\u001b[19~",
+    PF9: "\u001b[20~",
+    PF10: "\u001b[21~",
+    PF11: "\u001b[23~",
+    PF12: "\u001b[24~",
+  };
+  return table[key];
+}
+
+export interface VtSessionOptions {
+  protocol: Extract<TerminalProtocol, "ssh" | "telnet">;
+  channel: VtChannel;
+  cols?: number;
+  rows?: number;
+}
+
+export class VtSession implements TerminalSession {
+  readonly protocol: Extract<TerminalProtocol, "ssh" | "telnet">;
+  private readonly terminal: Terminal;
+  private readonly channel: VtChannel;
+  private readonly filter = new VtStreamFilter();
+  private readonly changes = new ChangeSignal();
+  private ended = false;
+  private disposed = false;
+
+  constructor(options: VtSessionOptions) {
+    this.protocol = options.protocol;
+    this.channel = options.channel;
+    this.terminal = new Terminal({
+      cols: options.cols ?? 80,
+      rows: options.rows ?? 24,
+      scrollback: VT_SCROLLBACK_LINES,
+      allowProposedApi: true,
+    });
+    // Belt and braces behind the stream filter: swallow every OSC we know of and every DCS.
+    for (const osc of [
+      0, 1, 2, 4, 7, 8, 10, 11, 12, 52, 104, 110, 111, 112, 1337,
+    ]) {
+      this.terminal.parser.registerOscHandler(osc, () => true);
+    }
+    for (const final of ["q", "p", "|", "{", "}", "t", "s"]) {
+      this.terminal.parser.registerDcsHandler({ final }, () => true);
+      this.terminal.parser.registerDcsHandler(
+        { intermediates: "$", final },
+        () => true,
+      );
+      this.terminal.parser.registerDcsHandler(
+        { intermediates: "+", final },
+        () => true,
+      );
+    }
+    this.terminal.onData((reply) => {
+      if (!this.ended && isAllowedEmulatorReply(reply))
+        this.channel.write(reply);
+    });
+    this.channel.onData((text) => {
+      if (this.disposed) return;
+      const clean = this.filter.push(text);
+      if (clean.length > 0)
+        this.terminal.write(clean, () => this.changes.notify());
+    });
+    this.channel.onClose(() => {
+      this.ended = true;
+      this.changes.notify();
+    });
+  }
+
+  get closed(): boolean {
+    return this.ended;
+  }
+
+  snapshot(): Promise<ScreenSnapshot> {
+    const buffer = this.terminal.buffer.active;
+    const { cols, rows } = this.terminal;
+    const lines: string[] = [];
+    for (let y = 0; y < rows; y++) {
+      const line =
+        buffer
+          .getLine(buffer.viewportY + y)
+          ?.translateToString(false, 0, cols) ?? "";
+      lines.push(stripControls(line).padEnd(cols, " ").slice(0, cols));
+    }
+    return Promise.resolve({
+      rows,
+      cols,
+      cursor: { row: buffer.cursorY + 1, col: buffer.cursorX + 1 },
+      lines,
+      fields: [],
+      formatted: false,
+    });
+  }
+
+  waitForUpdate(ms: number, signal?: AbortSignal): Promise<void> {
+    if (this.ended) return Promise.resolve();
+    return this.changes.wait(ms, signal);
+  }
+
+  moveCursor(): Promise<void> {
+    return Promise.reject(
+      new TerminalDeskError(
+        "UNSUPPORTED_ON_DESK",
+        "A VT session cannot move the cursor to a position",
+        {
+          reason: "VT_CURSOR",
+        },
+      ),
+    );
+  }
+
+  typeText(text: string): Promise<void> {
+    this.assertOpen();
+    this.channel.write(text);
+    return Promise.resolve();
+  }
+
+  eraseToEndOfField(): Promise<void> {
+    return Promise.reject(
+      new TerminalDeskError(
+        "UNSUPPORTED_ON_DESK",
+        "A VT screen has no fields",
+        { reason: "VT_HAS_NO_FIELDS" },
+      ),
+    );
+  }
+
+  pressKey(key: TerminalKey): Promise<void> {
+    this.assertOpen();
+    const sequence = keySequence(
+      key,
+      this.terminal.modes.applicationCursorKeysMode,
+    );
+    if (sequence === undefined) {
+      return Promise.reject(
+        new TerminalDeskError(
+          "UNSUPPORTED_ON_DESK",
+          `The key ${key} does not exist on a VT terminal`,
+          {
+            reason: "KEY_NOT_ON_VT",
+          },
+        ),
+      );
+    }
+    this.channel.write(sequence);
+    return Promise.resolve();
+  }
+
+  close(): Promise<void> {
+    if (!this.ended) {
+      this.ended = true;
+      this.channel.close();
+      this.changes.notify();
+    }
+    if (!this.disposed) {
+      this.disposed = true;
+      this.terminal.dispose();
+    }
+    return Promise.resolve();
+  }
+
+  private assertOpen(): void {
+    if (this.ended) {
+      throw new TerminalDeskError(
+        "DESK_UNAVAILABLE",
+        "The terminal session has ended",
+        {
+          reason: "session_closed",
+        },
+      );
+    }
+  }
+}
