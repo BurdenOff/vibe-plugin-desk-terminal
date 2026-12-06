@@ -159,6 +159,14 @@ const passwordStep = {
   expectedScreen: { equals: "SIGN ON TO TSO" },
 };
 
+/** The contract's refusal of a connect cancelled while it opens (section 16.5). */
+function expectCancelledConnect(result: TerminalActResult): void {
+  expect([codeOf(result), reasonOf(result)]).toEqual([
+    "TERMINAL_CONNECT_FAILED",
+    "cancelled",
+  ]);
+}
+
 describe("capabilities (desk contract v3, TM10)", () => {
   test("reports the terminal kind, the seven actions and the protocols it speaks", () => {
     const caps = harness().backend.capabilities();
@@ -384,7 +392,7 @@ describe("connect", () => {
     ).toEqual(["opened", "replaced", "opened"]);
   });
 
-  test("a connect cancelled while it opens closes the new session", async () => {
+  test("a connect cancelled before it opens never opens a session", async () => {
     const controller = new AbortController();
     const h = harness();
     const ctx = context(TN3270, {
@@ -395,8 +403,8 @@ describe("connect", () => {
       },
     });
     const result = await act(h, connect, ctx);
-    expect(reasonOf(result)).toBe("cancelled");
-    expect(h.sessions[0]?.closed).toBe(true);
+    expectCancelledConnect(result);
+    expect(h.sessions).toHaveLength(0);
     expect(h.backend.openSessions).toBe(0);
   });
 
@@ -849,5 +857,240 @@ describe("closing sessions (TM6)", () => {
     expect(calls.indexOf("key ENTER")).toBeLessThan(
       calls.lastIndexOf("snapshot"),
     );
+  });
+});
+
+/**
+ * A harness whose openers wait until the test lets each one finish. They
+ * ignore their signal, as the worst opener would, unless `obedient` is set.
+ */
+function gated(
+  options: Partial<TerminalDeskBackendOptions> & { obedient?: boolean } = {},
+) {
+  const { obedient, ...rest } = options;
+  const opened: FakeSession[] = [];
+  const release: Array<() => void> = [];
+  const open = (
+    _settings: RobotCredentialTerminal,
+    _timeoutMs: number,
+    signal: AbortSignal,
+  ) =>
+    new Promise<TerminalSession>((resolve, reject) => {
+      const session = new FakeSession("tn5250", [signOn(), menu()]);
+      const index = release.push(() => resolve(session)) - 1;
+      opened[index] = session;
+      if (obedient)
+        signal.addEventListener("abort", () => {
+          session.closedFlag = true;
+          reject(new Error("aborted by the opener"));
+        });
+    });
+  const h = harness(undefined, {
+    openers: {
+      tn5250: open,
+      ssh: () => Promise.reject(new Error("not used")),
+      telnet: () => Promise.reject(new Error("not used")),
+    },
+    endedConnectWaitMs: 10,
+    ...rest,
+  });
+  return { ...h, opened, release };
+}
+
+describe("a connect that is still opening (TM6)", () => {
+  const disconnect = { type: "terminal.disconnect" };
+
+  test("of two connects at once for one key, the newer wins and the older leaves nothing open", async () => {
+    const h = gated();
+    const first = act(h, connect, context(TN5250));
+    await tick();
+    const second = act(h, connect, context(TN5250));
+    await tick(30);
+    expect(h.release).toHaveLength(2);
+    // The older opener finishes last: it must not take the key back.
+    h.release[1]?.();
+    expect((await second).ok).toBe(true);
+    h.release[0]?.();
+    const refused = await first;
+    expect(codeOf(refused)).toBe("DESK_UNAVAILABLE");
+    expect(reasonOf(refused)).toBe("replaced");
+    expect(h.opened.map((s) => s.closed)).toEqual([true, false]);
+    expect(h.backend.openSessions).toBe(1);
+    expect(h.backend.openingSessions).toBe(0);
+    await h.backend.stop();
+    expect(h.opened.map((s) => s.closed)).toEqual([true, true]);
+  });
+
+  test("a replacing connect waits for the older one to let go before it opens", async () => {
+    const h = gated({ obedient: true, endedConnectWaitMs: 5_000 });
+    const first = act(h, connect, context(TN5250));
+    await tick();
+    const second = act(h, connect, context(TN5250));
+    expect(reasonOf(await first)).toBe("replaced");
+    await tick();
+    h.release[1]?.();
+    expect((await second).ok).toBe(true);
+    expect(h.opened.map((s) => s.closed)).toEqual([true, false]);
+  });
+
+  test("connects for different keys do not disturb each other", async () => {
+    const h = gated();
+    const first = act(h, connect, context(TN5250), "a");
+    const second = act(h, connect, context(TN5250), "b");
+    await tick();
+    for (const release of h.release) release();
+    expect([(await first).ok, (await second).ok]).toEqual([true, true]);
+    expect(h.backend.openSessions).toBe(2);
+  });
+
+  test("stop refuses it and its session is closed, however late the opener finishes", async () => {
+    const h = gated();
+    const pending = act(h, connect, context(TN5250));
+    await tick();
+    await h.backend.stop();
+    h.release[0]?.();
+    expect(reasonOf(await pending)).toBe("stopped");
+    expect(h.opened[0]?.closed).toBe(true);
+    expect(h.backend.openSessions).toBe(0);
+    expect(h.events).toEqual([]);
+  });
+
+  test("the kill switch refuses it, with or without another action to notice", async () => {
+    let killed = false;
+    const h = gated({ killSwitchEngaged: () => killed });
+    const pending = act(h, connect, context(TN5250), "a");
+    const other = act(h, connect, context(TN5250), "b");
+    await tick();
+    killed = true;
+    h.release[0]?.();
+    expect(codeOf(await pending)).toBe("KILL_SWITCH");
+    const noticed = await act(
+      h,
+      { type: "terminal.read" },
+      context(TN5250),
+      "c",
+    );
+    expect(codeOf(noticed)).toBe("KILL_SWITCH");
+    h.release[1]?.();
+    expect(codeOf(await other)).toBe("KILL_SWITCH");
+    expect(h.opened.map((s) => s.closed)).toEqual([true, true]);
+    expect(h.backend.openSessions).toBe(0);
+  });
+
+  test("a disconnect ends it, and a connect sent after the disconnect is kept", async () => {
+    const h = gated();
+    const first = act(h, connect, context(TN5250));
+    await tick();
+    const closing = act(h, disconnect, context(TN5250));
+    const second = act(h, connect, context(TN5250));
+    await tick(30);
+    h.release[1]?.();
+    h.release[0]?.();
+    expect((await closing).ok).toBe(true);
+    expectCancelledConnect(await first);
+    expect((await second).ok).toBe(true);
+    expect(h.opened.map((s) => s.closed)).toEqual([true, false]);
+  });
+
+  test("a cancel during the opener closes the new session, even when closing it fails", async () => {
+    const controller = new AbortController();
+    const h = gated();
+    const pending = act(
+      h,
+      connect,
+      context(TN5250, { signal: controller.signal }),
+    );
+    await tick();
+    controller.abort();
+    const session = h.opened[0];
+    if (!session) throw new Error("no session");
+    let closes = 0;
+    session.close = () => {
+      closes++;
+      return Promise.reject(new Error("already gone"));
+    };
+    h.release[0]?.();
+    expectCancelledConnect(await pending);
+    expect(closes).toBe(1);
+    expect(h.backend.openSessions).toBe(0);
+  });
+
+  test("a connect whose signal is already aborted opens nothing", async () => {
+    const h = gated();
+    const result = await act(
+      h,
+      connect,
+      context(TN5250, { signal: AbortSignal.abort() }),
+    );
+    expectCancelledConnect(result);
+    expect(h.release).toHaveLength(0);
+  });
+
+  test("a cancel while the first screen is read closes the session at once", async () => {
+    const controller = new AbortController();
+    const h = gated();
+    const pending = act(
+      h,
+      connect,
+      context(TN5250, { signal: controller.signal }),
+    );
+    await tick();
+    const session = h.opened[0];
+    if (!session) throw new Error("no session");
+    let failRead = () => {};
+    session.snapshot = () =>
+      new Promise((_resolve, reject) => {
+        failRead = () => reject(new Error("the session closed"));
+      });
+    h.release[0]?.();
+    await tick();
+    expect(h.backend.openSessions).toBe(1);
+    controller.abort();
+    // The read has not returned yet.
+    expect(h.backend.openSessions).toBe(0);
+    expect(session.closed).toBe(true);
+    failRead();
+    expectCancelledConnect(await pending);
+    expect(
+      h.events.map((e) => (e.kind === "closed" ? e.reason : e.kind)),
+    ).toEqual(["opened", "cancelled"]);
+  });
+
+  test("a connect that cannot read its first screen leaves no session open", async () => {
+    const h = gated();
+    const pending = act(h, connect, context(TN5250));
+    await tick();
+    const session = h.opened[0];
+    if (!session) throw new Error("no session");
+    session.snapshot = () => Promise.reject(new Error("host went away"));
+    h.release[0]?.();
+    expect((await pending).ok).toBe(false);
+    expect(session.closed).toBe(true);
+    expect(h.backend.openSessions).toBe(0);
+  });
+});
+
+describe("an old session of a key never closes the newer one (TM6)", () => {
+  test("its idle timer and its queued actions leave the newer session open", async () => {
+    const h = harness();
+    await act(h, connect, context(TN3270));
+    const oldTimer = h.timers[0];
+    const controller = new AbortController();
+    const waiting = act(
+      h,
+      { type: "terminal.wait", text: { equals: "NEVER" }, timeoutMs: 10_000 },
+      context(TN3270, { signal: controller.signal }),
+    );
+    const read = act(h, { type: "terminal.read" }, context(TN3270));
+    const disconnect = act(h, { type: "terminal.disconnect" }, context(TN3270));
+    await tick();
+    expect((await act(h, connect, context(TN3270))).ok).toBe(true);
+    controller.abort();
+    oldTimer?.fire();
+    expect(reasonOf(await waiting)).toBe("session_closed");
+    expect(reasonOf(await read)).toBe("session_closed");
+    expect((await disconnect).ok).toBe(true);
+    expect(h.sessions.map((s) => s.closed)).toEqual([true, false]);
+    expect(h.backend.openSessions).toBe(1);
   });
 });

@@ -285,6 +285,55 @@ describe("the plugin", () => {
     await plugin.onServerStop?.();
   });
 
+  test("the kill switch poll also ends a connect that is still opening", async () => {
+    const manager = { killSwitchEngaged: false };
+    let aborted = false;
+    const plugin = createDeskTerminalPlugin({
+      findS3270: () => ({ ok: false, reason: "not needed" }),
+      killSwitchPollMs: 20,
+      openers: {
+        tn5250: (_settings, _timeoutMs, signal) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              reject(new Error("aborted"));
+            });
+          }),
+        ssh: () => Promise.reject(new Error("not used")),
+        telnet: () => Promise.reject(new Error("not used")),
+      },
+    })(profile());
+    const { host, providers } = fakeHost({}, { "desk/manager": manager });
+    await plugin.onServerStart?.({}, host);
+    const backend = providers[0]?.provider as TerminalDeskBackend;
+    const pending = backend.act({
+      sessionKey: "k",
+      action: {
+        type: "terminal.connect",
+        connectionRef: "tc_ABCDEFGHIJKLMNOP",
+      },
+      context: {
+        resolveConnection: () =>
+          Promise.resolve({
+            settings: {
+              protocol: "tn5250",
+              host: "ibmi.example.com",
+              port: 992,
+            },
+          }),
+        resolveSecret: () => Promise.resolve(null),
+      },
+    });
+    await tick();
+    expect(backend.openingSessions).toBe(1);
+    manager.killSwitchEngaged = true;
+    const result = await pending;
+    expect(!result.ok && result.error.code).toBe("KILL_SWITCH");
+    expect(aborted).toBe(true);
+    expect(backend.openingSessions).toBe(0);
+    await plugin.onServerStop?.();
+  });
+
   test("real openers offer tn3270 only with a pinned s3270", () => {
     expect(Object.keys(realOpeners(null, "/x")).sort()).toEqual([
       "ssh",
