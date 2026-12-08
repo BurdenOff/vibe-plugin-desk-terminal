@@ -8,7 +8,7 @@
  * set to swallow everything, and it may only answer the host with a cursor
  * position report or device attributes. Screen text is read from the
  * emulator's buffer with control characters removed. Scrollback is capped at
- * 10,000 lines.
+ * 10,000 lines, and pending inbound bytes are bounded with backpressure (M3).
  */
 import { Terminal } from "@xterm/headless";
 import type {
@@ -22,8 +22,12 @@ import {
   stripControls,
   VtStreamFilter,
 } from "./sanitize.js";
-import type { ScreenSnapshot } from "./screen.js";
-import { ChangeSignal, type TerminalSession } from "./session.js";
+import { screenHasText, type ScreenSnapshot } from "./screen.js";
+import {
+  ChangeSignal,
+  type SecretWriteGuard,
+  type TerminalSession,
+} from "./session.js";
 
 /** The byte channel under a VT session: an SSH shell channel or a telnet socket. */
 export interface VtChannel {
@@ -31,10 +35,17 @@ export interface VtChannel {
   /** Called with host output already decoded to text. */
   onData(listener: (text: string) => void): void;
   onClose(listener: () => void): void;
+  /** Optional flow-control hooks to pause/resume host reads under backpressure. */
+  pause?(): void;
+  resume?(): void;
   close(): void;
 }
 
 export const VT_SCROLLBACK_LINES = 10_000;
+/** Pending emulator write bytes above which the channel is paused (M3). */
+export const VT_BACKPRESSURE_HIGH_WATER = 256 * 1024;
+/** Hard cap on pending emulator write bytes; exceeding it closes the session (M3). */
+export const VT_MAX_PENDING_BYTES = 1024 * 1024;
 
 /** What each key sends. Application cursor mode changes the arrow keys. */
 function keySequence(
@@ -75,6 +86,8 @@ export interface VtSessionOptions {
   channel: VtChannel;
   cols?: number;
   rows?: number;
+  /** Override pending-byte cap for tests. */
+  maxPendingBytes?: number;
 }
 
 export class VtSession implements TerminalSession {
@@ -83,12 +96,18 @@ export class VtSession implements TerminalSession {
   private readonly channel: VtChannel;
   private readonly filter = new VtStreamFilter();
   private readonly changes = new ChangeSignal();
+  private readonly maxPendingBytes: number;
   private ended = false;
   private disposed = false;
+  private hostRevision = 0;
+  private pendingBytes = 0;
+  private pendingWrites = 0;
+  private paused = false;
 
   constructor(options: VtSessionOptions) {
     this.protocol = options.protocol;
     this.channel = options.channel;
+    this.maxPendingBytes = options.maxPendingBytes ?? VT_MAX_PENDING_BYTES;
     this.terminal = new Terminal({
       cols: options.cols ?? 80,
       rows: options.rows ?? 24,
@@ -117,10 +136,35 @@ export class VtSession implements TerminalSession {
         this.channel.write(reply);
     });
     this.channel.onData((text) => {
-      if (this.disposed) return;
+      if (this.disposed || this.ended) return;
       const clean = this.filter.push(text);
-      if (clean.length > 0)
-        this.terminal.write(clean, () => this.changes.notify());
+      if (clean.length === 0) return;
+      const byteLength = Buffer.byteLength(clean, "utf8");
+      if (this.pendingBytes + byteLength > this.maxPendingBytes) {
+        void this.close();
+        return;
+      }
+      this.hostRevision++;
+      this.pendingBytes += byteLength;
+      this.pendingWrites++;
+      if (!this.paused && this.pendingBytes >= VT_BACKPRESSURE_HIGH_WATER) {
+        this.paused = true;
+        this.channel.pause?.();
+      }
+      this.terminal.write(clean, () => {
+        this.pendingBytes = Math.max(0, this.pendingBytes - byteLength);
+        this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+        if (
+          this.paused &&
+          !this.ended &&
+          this.pendingBytes < VT_BACKPRESSURE_HIGH_WATER / 2
+        ) {
+          this.paused = false;
+          this.channel.resume?.();
+        }
+        this.hostRevision++;
+        this.changes.notify();
+      });
     });
     this.channel.onClose(() => {
       this.ended = true;
@@ -132,7 +176,7 @@ export class VtSession implements TerminalSession {
     return this.ended;
   }
 
-  snapshot(): Promise<ScreenSnapshot> {
+  private buildSnapshot(): ScreenSnapshot {
     const buffer = this.terminal.buffer.active;
     const { cols, rows } = this.terminal;
     const lines: string[] = [];
@@ -143,14 +187,57 @@ export class VtSession implements TerminalSession {
           ?.translateToString(false, 0, cols) ?? "";
       lines.push(stripControls(line).padEnd(cols, " ").slice(0, cols));
     }
-    return Promise.resolve({
+    return {
       rows,
       cols,
       cursor: { row: buffer.cursorY + 1, col: buffer.cursorX + 1 },
       lines,
       fields: [],
       formatted: false,
-    });
+      revision: this.hostRevision,
+    };
+  }
+
+  snapshot(): Promise<ScreenSnapshot> {
+    return Promise.resolve(this.buildSnapshot());
+  }
+
+  /**
+   * Synchronously verify the live VT buffer, revision, marker, and cursor
+   * immediately before writing the secret (H3).
+   */
+  secretWrite(guard: SecretWriteGuard, secret: string): Promise<void> {
+    this.assertOpen();
+    if (
+      this.pendingWrites > 0 ||
+      (guard.expectedRevision !== undefined &&
+        this.hostRevision !== guard.expectedRevision)
+    ) {
+      return Promise.reject(
+        new TerminalDeskError(
+          "TERMINAL_SECRET_FIELD_MISMATCH",
+          "The robot did not type the password: the screen changed before typing",
+          { reason: "SCREEN_CHANGED" },
+        ),
+      );
+    }
+    const live = this.buildSnapshot();
+    if (
+      live.formatted !== guard.formatted ||
+      !screenHasText(live, guard.expectedScreen) ||
+      live.cursor.row !== guard.cursor.row ||
+      live.cursor.col !== guard.cursor.col
+    ) {
+      return Promise.reject(
+        new TerminalDeskError(
+          "TERMINAL_SECRET_FIELD_MISMATCH",
+          "The robot did not type the password: the screen or cursor changed before typing",
+          { reason: "SCREEN_CHANGED" },
+        ),
+      );
+    }
+    this.channel.write(secret);
+    return Promise.resolve();
   }
 
   waitForUpdate(ms: number, signal?: AbortSignal): Promise<void> {

@@ -8,12 +8,20 @@
  *   opens.
  * - Password and private key come from the one-time secret reference of the
  *   step's connection and are held only for the handshake.
+ * - The destination host is resolved and pinned to a verified numeric IP
+ *   before dialing so `ssh2` cannot re-resolve DNS to a restricted address (H2).
  */
 import { createHash } from "node:crypto";
 
 import { Client, type ClientChannel } from "ssh2";
 
 import { TerminalDeskError, describeFailure } from "./errors.js";
+import {
+  canonicalizeIp,
+  isRestrictedIp,
+  resolveDestination,
+  type DnsLookup,
+} from "./hosts.js";
 import type { VtChannel } from "./vt.js";
 
 /** The OpenSSH SHA-256 fingerprint of a raw public key: `SHA256:` and unpadded base64. */
@@ -37,12 +45,65 @@ export interface OpenSshOptions {
   rows: number;
   timeoutMs: number;
   signal?: AbortSignal;
+  /** Pre-resolved numeric IP address pinned by the caller. */
+  resolvedAddress?: string;
+  /** Allow loopback/private/link-local addresses when explicitly approved by policy. */
+  allowPrivateAddresses?: boolean;
+  /** Injectable DNS lookup for direct callers that do not pass `resolvedAddress`. */
+  lookup?: DnsLookup;
   /** Replaces the client constructor. Tests only. */
   createClient?: () => Client;
 }
 
 /** Connect, verify the host key, authenticate and open an interactive shell. */
-export function openSsh(options: OpenSshOptions): Promise<VtChannel> {
+export async function openSsh(options: OpenSshOptions): Promise<VtChannel> {
+  const deadline = Date.now() + options.timeoutMs;
+  let dialHost: string;
+  if (options.resolvedAddress !== undefined) {
+    const canonical = canonicalizeIp(options.resolvedAddress);
+    if (canonical === undefined) {
+      throw new TerminalDeskError(
+        "URL_BLOCKED",
+        "The robot is not allowed to reach this host",
+        { reason: "INVALID_HOST" },
+      );
+    }
+    if (isRestrictedIp(canonical) && !options.allowPrivateAddresses) {
+      throw new TerminalDeskError(
+        "URL_BLOCKED",
+        "The robot is not allowed to reach a private or local address",
+        { reason: "RESTRICTED_IP" },
+      );
+    }
+    dialHost = canonical;
+  } else {
+    const destination = await resolveDestination({
+      host: options.host,
+      port: options.port,
+      timeoutMs: Math.max(0, deadline - Date.now()),
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.lookup ? { lookup: options.lookup } : {}),
+      ...(options.allowPrivateAddresses ? { allowPrivateAddresses: true } : {}),
+    });
+    dialHost = destination.address;
+  }
+
+  const remainingMs = deadline - Date.now();
+  if (options.signal?.aborted) {
+    throw new TerminalDeskError(
+      "TERMINAL_CONNECT_FAILED",
+      "The connection was cancelled",
+      { reason: "cancelled" },
+    );
+  }
+  if (remainingMs <= 0) {
+    throw new TerminalDeskError(
+      "TERMINAL_CONNECT_FAILED",
+      "The host did not answer in time",
+      { reason: "timeout" },
+    );
+  }
+
   const client = (options.createClient ?? (() => new Client()))();
   let hostKeyMismatch = false;
   return new Promise((resolve, reject) => {
@@ -72,7 +133,7 @@ export function openSsh(options: OpenSshOptions): Promise<VtChannel> {
             { reason: "timeout" },
           ),
         ),
-      options.timeoutMs,
+      remainingMs,
     );
     // Forwarding the server asks for is always refused (TM3).
     client.on("tcp connection", (_details, _accept, refuse) => refuse());
@@ -136,7 +197,7 @@ export function openSsh(options: OpenSshOptions): Promise<VtChannel> {
     }
     options.signal?.addEventListener("abort", onAbort, { once: true });
     client.connect({
-      host: options.host,
+      host: dialHost,
       port: options.port,
       username: options.credential.username,
       ...(options.credential.password !== undefined
@@ -145,7 +206,7 @@ export function openSsh(options: OpenSshOptions): Promise<VtChannel> {
       ...(options.credential.privateKey !== undefined
         ? { privateKey: options.credential.privateKey }
         : {}),
-      readyTimeout: options.timeoutMs,
+      readyTimeout: remainingMs,
       tryKeyboard: false,
       agentForward: false,
       hostVerifier: (key: Buffer) => {
@@ -176,6 +237,14 @@ function sshChannel(client: Client, channel: ClientChannel): VtChannel {
     onClose: (listener) => {
       channel.on("close", listener);
       client.on("close", listener);
+    },
+    pause: () => {
+      channel.pause();
+      channel.stderr.pause();
+    },
+    resume: () => {
+      channel.resume();
+      channel.stderr.resume();
     },
     close: () => {
       channel.close();

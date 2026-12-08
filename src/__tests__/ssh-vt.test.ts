@@ -10,7 +10,7 @@ import { openSsh, sshFingerprint } from "../ssh.js";
 import { openTelnetVt } from "../telnet-vt.js";
 import { DO, IAC, OPT_ECHO, OPT_TTYPE, SB, SE, WILL } from "../telnet.js";
 import { type VtChannel, VtSession } from "../vt.js";
-import { FakeSocket, tick } from "./helpers.js";
+import { FakeSocket, TEST_PUBLIC_IP, tick } from "./helpers.js";
 
 const PASSWORD = "Canary-ssh-4417";
 
@@ -98,6 +98,7 @@ const SECRET_REF = "sr_ABCDEFGHIJKLMNOP";
 function backendFor(): TerminalDeskBackend {
   return new TerminalDeskBackend({
     openers: realOpeners(null, "/nonexistent"),
+    allowPrivateAddresses: true,
   });
 }
 
@@ -228,6 +229,7 @@ describe("VT over SSH (TM3, TM5)", () => {
       cols: 80,
       rows: 24,
       timeoutMs: 10_000,
+      allowPrivateAddresses: true,
     });
     for (let i = 0; i < 50 && host.forwardResults.length === 0; i++)
       await tick(20);
@@ -243,6 +245,7 @@ describe("VT over SSH (TM3, TM5)", () => {
       term: "xterm",
       cols: 80,
       rows: 24,
+      allowPrivateAddresses: true,
     };
     await expect(
       openSsh({ ...base, port: 1, timeoutMs: 5_000 }),
@@ -369,6 +372,7 @@ describe("VT over telnet", () => {
       cols: 80,
       rows: 24,
       timeoutMs: 2_000,
+      resolvedAddress: TEST_PUBLIC_IP,
       connectTcp: () => socket.asSocket(),
     });
     const texts: string[] = [];

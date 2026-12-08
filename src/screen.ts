@@ -39,6 +39,8 @@ export interface ScreenSnapshot {
   fields: ScreenField[];
   /** True for 3270 and 5250 (block mode), false for VT. */
   formatted: boolean;
+  /** Monotonic host-update revision for TOCTOU checks, when tracked by the session. */
+  revision?: number;
 }
 
 /** Where a target points: a screen position, and the field there, if any. */
@@ -236,28 +238,105 @@ export function screenText(snapshot: ScreenSnapshot): string {
   return snapshot.lines.map((line) => line.replace(/\s+$/, "")).join("\n");
 }
 
+/** Minimum fragment length masked anywhere on screen for partial/clipped secret echoes. */
+const MIN_FRAGMENT_MASK_LENGTH = 4;
+/** Minimum prefix length masked when followed by whitespace or end-of-line (incomplete echo). */
+const MIN_PREFIX_MASK_LENGTH = 3;
+
+/** Anchored entry position of a secret typed on an unformatted (VT) screen. */
+export interface SecretEchoAnchor {
+  row: number;
+  col: number;
+  secretIndex: number;
+}
+
 /**
- * Replace every occurrence of a typed secret in screen lines (VT echo, TM1).
+ * Replace every occurrence of a typed secret — and partial, prefix, or clipped
+ * fragments of it — in screen lines (VT echo, TM1, M1).
+ *
  * Lines keep their width. The lines are searched as one run, so a secret that
  * wraps past the right margin onto the next row is masked too.
  */
 export function maskSecrets(
   lines: string[],
   secrets: readonly string[],
+  anchors?: readonly SecretEchoAnchor[],
 ): string[] {
-  const real = secrets.filter((secret) => secret.length > 0);
+  const real = secrets
+    .map((secret, index) => ({ secret, index }))
+    .filter((item) => item.secret.length > 0);
   if (real.length === 0) return lines;
   const joined = lines.join("");
   const hidden = new Uint8Array(joined.length);
-  for (const secret of real) {
+  const cols = lines[0]?.length ?? 0;
+
+  const markAll = (needle: string): void => {
     for (
-      let at = joined.indexOf(secret);
+      let at = joined.indexOf(needle);
       at >= 0;
-      at = joined.indexOf(secret, at + 1)
+      at = joined.indexOf(needle, at + 1)
     ) {
-      hidden.fill(1, at, at + secret.length);
+      hidden.fill(1, at, at + needle.length);
+    }
+  };
+
+  for (const { secret } of real) {
+    // 1. Always mask exact full occurrences (including wrapped across rows).
+    markAll(secret);
+
+    // 2. Mask any contiguous substring of length >= 4 (covers partial prefixes,
+    //    suffixes, and clipped/overwritten echoes without regex backtracking).
+    if (secret.length >= MIN_FRAGMENT_MASK_LENGTH) {
+      const seen = new Set<string>();
+      for (let i = 0; i <= secret.length - MIN_FRAGMENT_MASK_LENGTH; i++) {
+        const window = secret.slice(i, i + MIN_FRAGMENT_MASK_LENGTH);
+        if (seen.has(window)) continue;
+        seen.add(window);
+        markAll(window);
+      }
+    }
+
+    // 3. Mask a 3-character prefix when immediately followed by whitespace or
+    //    a row/screen boundary (catches short incomplete echoes in flight).
+    if (secret.length >= MIN_PREFIX_MASK_LENGTH) {
+      const prefix = secret.slice(0, MIN_PREFIX_MASK_LENGTH);
+      for (
+        let at = joined.indexOf(prefix);
+        at >= 0;
+        at = joined.indexOf(prefix, at + 1)
+      ) {
+        const end = at + prefix.length;
+        const atRowEnd = cols > 0 && end % cols === 0;
+        const nextChar = joined[end];
+        if (
+          end >= joined.length ||
+          atRowEnd ||
+          nextChar === undefined ||
+          /\s/.test(nextChar)
+        ) {
+          hidden.fill(1, at, end);
+        }
+      }
     }
   }
+
+  // 4. Mask even 1-3 character partial echoes at the anchored VT entry position.
+  if (anchors && cols > 0) {
+    for (const anchor of anchors) {
+      const secret = secrets[anchor.secretIndex];
+      if (!secret || secret.length === 0) continue;
+      if (anchor.row < 1 || anchor.col < 1) continue;
+      const start = (anchor.row - 1) * cols + (anchor.col - 1);
+      if (start < 0 || start >= joined.length) continue;
+      let matched = 0;
+      const limit = Math.min(secret.length, joined.length - start);
+      while (matched < limit && joined[start + matched] === secret[matched]) {
+        matched++;
+      }
+      if (matched > 0) hidden.fill(1, start, start + matched);
+    }
+  }
+
   const out: string[] = [];
   let offset = 0;
   for (const line of lines) {

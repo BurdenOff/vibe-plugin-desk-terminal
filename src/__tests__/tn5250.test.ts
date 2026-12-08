@@ -38,7 +38,7 @@ import {
   recordHeader,
   Tn5250Session,
 } from "../tn5250/session.js";
-import { FakeSocket, tick } from "./helpers.js";
+import { FakeSocket, TEST_PUBLIC_IP, tick } from "./helpers.js";
 
 const cp037 = codePageOf("cp037");
 if (!cp037) throw new Error("cp037 missing");
@@ -363,9 +363,15 @@ describe("Display5250", () => {
       expect(display.cursor).toBeGreaterThanOrEqual(0);
       expect(display.cursor).toBeLessThan(display.size);
       expect(display.address).toBeLessThanOrEqual(display.size);
-      for (const field of display.fields) {
+      for (let i = 0; i < display.fields.length; i++) {
+        const field = display.fields[i]!;
+        expect(field.start).toBeGreaterThanOrEqual(1);
         expect(field.start).toBeLessThan(display.size);
-        expect(field.length).toBeLessThanOrEqual(display.size);
+        expect(field.start + field.length).toBeLessThanOrEqual(display.size);
+        if (i > 0) {
+          const prev = display.fields[i - 1]!;
+          expect(prev.start + prev.length).toBeLessThanOrEqual(field.start - 1);
+        }
       }
       expect(display.lines(cp037)).toHaveLength(24);
     }
@@ -595,6 +601,7 @@ describe("Tn5250Session over a fake host", () => {
       settings: { ...settings, ...extra },
       timeoutMs,
       keyboardWaitMs: 100,
+      resolvedAddress: TEST_PUBLIC_IP,
       connectTcp: () => {
         socket = new FakeSocket();
         setTimeout(() => socket && host(socket), 5);

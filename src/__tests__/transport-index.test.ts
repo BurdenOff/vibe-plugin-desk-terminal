@@ -20,6 +20,7 @@ import {
   recordingLogger,
   screen,
   startError,
+  testLookup,
   tick,
 } from "./helpers.js";
 
@@ -76,7 +77,7 @@ describe("openStream (TM2)", () => {
         tls: { serverName: "localhost" },
       };
       await expect(
-        openStream({ settings, timeoutMs: 5_000 }),
+        openStream({ settings, timeoutMs: 5_000, allowPrivateAddresses: true }),
       ).rejects.toMatchObject({ code: "TERMINAL_TLS_FAILED" });
       const socket = await openStream({
         settings: {
@@ -84,6 +85,7 @@ describe("openStream (TM2)", () => {
           tls: { serverName: "localhost", caCertificatePem: cert.cert },
         },
         timeoutMs: 5_000,
+        allowPrivateAddresses: true,
       });
       expect(socket.destroyed).toBe(false);
       socket.destroy();
@@ -98,6 +100,7 @@ describe("openStream (TM2)", () => {
             },
           },
           timeoutMs: 5_000,
+          allowPrivateAddresses: true,
         }),
       ).rejects.toMatchObject({ code: "TERMINAL_TLS_FAILED" });
     },
@@ -111,13 +114,18 @@ describe("openStream (TM2)", () => {
       allowPlaintext: true,
     };
     await expect(
-      openStream({ settings: plain, timeoutMs: 5_000 }),
+      openStream({
+        settings: plain,
+        timeoutMs: 5_000,
+        allowPrivateAddresses: true,
+      }),
     ).rejects.toMatchObject({ code: "TERMINAL_CONNECT_FAILED" });
     const silentPort = await listen(createServer(() => {}));
     await expect(
       openStream({
         settings: { protocol: "tn5250", host: "127.0.0.1", port: silentPort },
         timeoutMs: 150,
+        allowPrivateAddresses: true,
       }),
     ).rejects.toMatchObject({
       code: "TERMINAL_CONNECT_FAILED",
@@ -128,6 +136,7 @@ describe("openStream (TM2)", () => {
       settings: { protocol: "tn5250", host: "127.0.0.1", port: silentPort },
       timeoutMs: 5_000,
       signal: controller.signal,
+      allowPrivateAddresses: true,
     });
     controller.abort();
     await expect(pending).rejects.toMatchObject({
@@ -140,11 +149,13 @@ describe("openStream (TM2)", () => {
         settings: { ...plain, port: silentPort },
         timeoutMs: 5_000,
         signal: already.signal,
+        allowPrivateAddresses: true,
       }),
     ).rejects.toMatchObject({ detail: { reason: "cancelled" } });
     const ok = await openStream({
       settings: { ...plain, host: "[127.0.0.1]", port: silentPort },
       timeoutMs: 5_000,
+      allowPrivateAddresses: true,
     });
     ok.destroy();
   });
@@ -188,6 +199,7 @@ describe("the plugin", () => {
         ok: false,
         reason: "s3270 is not installed (apt install s3270)",
       }),
+      lookup: testLookup,
       openers: {
         tn5250: () => Promise.resolve(session),
         ssh: () => Promise.resolve(session),
@@ -249,6 +261,7 @@ describe("the plugin", () => {
         },
       }),
       killSwitchPollMs: 20,
+      lookup: testLookup,
       openers: {
         tn5250: () => Promise.resolve(session),
         ssh: () => Promise.resolve(session),
@@ -291,6 +304,7 @@ describe("the plugin", () => {
     const plugin = createDeskTerminalPlugin({
       findS3270: () => ({ ok: false, reason: "not needed" }),
       killSwitchPollMs: 20,
+      lookup: testLookup,
       openers: {
         tn5250: (_settings, _timeoutMs, signal) =>
           new Promise((_resolve, reject) => {

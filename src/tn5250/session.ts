@@ -23,8 +23,18 @@ import type {
 
 import { TerminalDeskError } from "../errors.js";
 import { stripControls } from "../sanitize.js";
-import type { ScreenField, ScreenSnapshot } from "../screen.js";
-import { ChangeSignal, type TerminalSession } from "../session.js";
+import {
+  resolveTarget,
+  roomInField,
+  screenHasText,
+  type ScreenField,
+  type ScreenSnapshot,
+} from "../screen.js";
+import {
+  ChangeSignal,
+  type SecretWriteGuard,
+  type TerminalSession,
+} from "../session.js";
 import {
   OPT_BINARY,
   OPT_EOR,
@@ -48,6 +58,8 @@ const GDS_RECORD_TYPE = 0x12a0;
 export const RECORD_HEADER_LENGTH = 10;
 /** The largest record the subset accepts from a host. */
 export const MAX_RECORD_BYTES = 65_536;
+/** Maximum host-triggered replies answered from a single record (M3). */
+export const MAX_REPLIES_PER_RECORD = 8;
 
 export const OPCODE = {
   noOp: 0x00,
@@ -199,6 +211,12 @@ export interface Tn5250SessionOptions {
   settings: RobotCredentialTerminal;
   timeoutMs: number;
   signal?: AbortSignal;
+  /** Pre-resolved numeric IP address pinned by the caller. */
+  resolvedAddress?: string;
+  /** Allow loopback/private/link-local addresses when explicitly approved by policy. */
+  allowPrivateAddresses?: boolean;
+  /** Injectable DNS lookup for direct callers that do not pass `resolvedAddress`. */
+  lookup?: OpenStreamOptions["lookup"];
   /** Replaces the socket factories. Tests only. */
   connectTcp?: OpenStreamOptions["connectTcp"];
   connectTls?: OpenStreamOptions["connectTls"];
@@ -221,6 +239,8 @@ export class Tn5250Session implements TerminalSession {
   private ended = false;
   /** Set once the host painted anything, so connect can tell a live host from a silent port. */
   private painted = false;
+  /** Monotonic revision incremented on every valid host record (H3). */
+  private hostRevision = 0;
   /** How long an AID key waits for the keyboard. */
   keyboardWaitMs = KEYBOARD_WAIT_MS;
 
@@ -281,6 +301,11 @@ export class Tn5250Session implements TerminalSession {
       settings: options.settings,
       timeoutMs: options.timeoutMs,
       ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.resolvedAddress !== undefined
+        ? { resolvedAddress: options.resolvedAddress }
+        : {}),
+      ...(options.allowPrivateAddresses ? { allowPrivateAddresses: true } : {}),
+      ...(options.lookup ? { lookup: options.lookup } : {}),
       ...(options.connectTcp ? { connectTcp: options.connectTcp } : {}),
       ...(options.connectTls ? { connectTls: options.connectTls } : {}),
     });
@@ -338,19 +363,28 @@ export class Tn5250Session implements TerminalSession {
     this.record = [];
     if (this.recordTooLong) return;
     let requests: HostRequest[] = [];
-    let opcode: number = OPCODE.noOp;
+    let opcode: number;
     try {
       const record = parseRecord(bytes);
       opcode = record.opcode;
       if (record.data.length > 0)
         requests = this.display.applyRecord(record.data);
       this.painted = true;
+      this.hostRevision++;
     } catch (err) {
       // A malformed record is dropped whole; the screen keeps what earlier records painted.
       if (!(err instanceof StreamError)) throw err;
+      return;
     }
     if (opcode === OPCODE.cancelInvite) this.send(OPCODE.cancelInvite, []);
-    for (const request of requests) this.answer(request);
+    let repliesSent = 0;
+    for (const request of requests) {
+      if (request.kind !== "read") {
+        if (repliesSent >= MAX_REPLIES_PER_RECORD) break;
+        repliesSent++;
+      }
+      this.answer(request);
+    }
     this.changes.notify();
   }
 
@@ -383,7 +417,7 @@ export class Tn5250Session implements TerminalSession {
     this.socket.write(telnetEncode(record, true));
   }
 
-  snapshot(): Promise<ScreenSnapshot> {
+  private buildSnapshot(): ScreenSnapshot {
     const { rows, cols } = this.display;
     const lines = this.display
       .lines(this.codePage)
@@ -396,14 +430,129 @@ export class Tn5250Session implements TerminalSession {
       hidden: isNonDisplay(field.attribute),
     }));
     const cursor = this.display.cursor;
-    return Promise.resolve({
+    return {
       rows,
       cols,
       cursor: { row: Math.floor(cursor / cols) + 1, col: (cursor % cols) + 1 },
       lines,
       fields,
       formatted: fields.length > 0,
+      revision: this.hostRevision,
+    };
+  }
+
+  snapshot(): Promise<ScreenSnapshot> {
+    return Promise.resolve(this.buildSnapshot());
+  }
+
+  /**
+   * Synchronously verify the live screen, target field attributes, and capacity
+   * immediately before moving, erasing, and writing the secret (H3).
+   */
+  secretWrite(guard: SecretWriteGuard, secret: string): Promise<void> {
+    this.assertOpen();
+    if (
+      guard.expectedRevision !== undefined &&
+      this.hostRevision !== guard.expectedRevision
+    ) {
+      return Promise.reject(
+        new TerminalDeskError(
+          "TERMINAL_SECRET_FIELD_MISMATCH",
+          "The robot did not type the password: the screen changed before typing",
+          { reason: "SCREEN_CHANGED" },
+        ),
+      );
+    }
+    const live = this.buildSnapshot();
+    if (!live.formatted || !guard.formatted || !guard.field || !guard.at) {
+      return Promise.reject(
+        new TerminalDeskError(
+          "TERMINAL_SECRET_FIELD_MISMATCH",
+          "The robot did not type the password: the screen changed before typing",
+          { reason: "SCREEN_CHANGED" },
+        ),
+      );
+    }
+    if (!screenHasText(live, guard.expectedScreen)) {
+      return Promise.reject(
+        new TerminalDeskError(
+          "TERMINAL_SECRET_FIELD_MISMATCH",
+          "The robot did not type the password: the screen changed before typing",
+          { reason: "SCREEN_CHANGED" },
+        ),
+      );
+    }
+    let resolved;
+    try {
+      resolved = resolveTarget(live, guard.target);
+    } catch {
+      return Promise.reject(
+        new TerminalDeskError(
+          "TERMINAL_SECRET_FIELD_MISMATCH",
+          "The robot did not type the password: the field changed before typing",
+          { reason: "SCREEN_CHANGED" },
+        ),
+      );
+    }
+    const field = resolved.field;
+    if (
+      !field ||
+      field.protected ||
+      !field.hidden ||
+      field.row !== guard.field.row ||
+      field.col !== guard.field.col ||
+      field.length !== guard.field.length
+    ) {
+      return Promise.reject(
+        new TerminalDeskError(
+          "TERMINAL_SECRET_FIELD_MISMATCH",
+          "The robot did not type the password: the field changed before typing",
+          { reason: "SCREEN_CHANGED" },
+        ),
+      );
+    }
+    const at =
+      "field" in guard.target
+        ? { row: field.row, col: field.col }
+        : { row: resolved.row, col: resolved.col };
+    if (at.row !== guard.at.row || at.col !== guard.at.col) {
+      return Promise.reject(
+        new TerminalDeskError(
+          "TERMINAL_SECRET_FIELD_MISMATCH",
+          "The robot did not type the password: the cursor target changed before typing",
+          { reason: "SCREEN_CHANGED" },
+        ),
+      );
+    }
+    if (secret.length > roomInField(live, field, at.row, at.col)) {
+      return Promise.reject(
+        new TerminalDeskError(
+          "TERMINAL_SECRET_FIELD_MISMATCH",
+          "The robot did not type the password: it is longer than the field",
+          { reason: "SECRET_LONGER_THAN_FIELD" },
+        ),
+      );
+    }
+    const bytes: number[] = [];
+    for (const char of secret) {
+      const byte = this.codePage.toByte(char);
+      if (byte === undefined) {
+        return Promise.reject(
+          new TerminalDeskError(
+            "UNSUPPORTED_ON_DESK",
+            "The text has a character the code page cannot send",
+            { reason: "CODE_PAGE_CHARACTER" },
+          ),
+        );
+      }
+      bytes.push(byte);
+    }
+    this.local(() => {
+      this.display.moveCursor(at.row, at.col);
+      this.display.eraseToEndOfField();
+      this.display.typeAtCursor(bytes);
     });
+    return Promise.resolve();
   }
 
   waitForUpdate(ms: number, signal?: AbortSignal): Promise<void> {
