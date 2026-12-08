@@ -138,6 +138,7 @@ export class Display5250 {
     this.cursor = 0;
     this.address = 0;
     this.errorLine = null;
+    this.errorBytes = null;
     this.pendingRead = null;
   }
 
@@ -155,8 +156,40 @@ export class Display5250 {
     this.address++;
   }
 
-  /** Parse one record's data (after the record header). Returns what the host asks for. */
+  /** Clone mutable screen state so `applyRecord` can stage and commit atomically (M2). */
+  private clone(): Display5250 {
+    const copy = new Display5250(this.rows, this.cols);
+    copy.chars.set(this.chars);
+    copy.attributeAt.set(this.attributeAt);
+    copy.fields = this.fields.map((field) => ({ ...field }));
+    copy.cursor = this.cursor;
+    copy.address = this.address;
+    copy.pendingRead = this.pendingRead;
+    copy.errorLine = this.errorLine;
+    copy.errorBytes = this.errorBytes ? Uint8Array.from(this.errorBytes) : null;
+    return copy;
+  }
+
+  private commitFrom(staged: Display5250): void {
+    this.chars.set(staged.chars);
+    this.attributeAt.set(staged.attributeAt);
+    this.fields = staged.fields;
+    this.cursor = staged.cursor;
+    this.address = staged.address;
+    this.pendingRead = staged.pendingRead;
+    this.errorLine = staged.errorLine;
+    this.errorBytes = staged.errorBytes;
+  }
+
+  /** Parse one record's data (after the record header) atomically. Returns what the host asks for. */
   applyRecord(data: Uint8Array): HostRequest[] {
+    const staged = this.clone();
+    const requests = staged.applyRecordInPlace(data);
+    this.commitFrom(staged);
+    return requests;
+  }
+
+  private applyRecordInPlace(data: Uint8Array): HostRequest[] {
     const requests: HostRequest[] = [];
     const reader = new Reader(data);
     while (!reader.done) {
@@ -313,19 +346,31 @@ export class Display5250 {
     if (!isAttributeByte(attribute))
       throw new StreamError("SF without an attribute");
     const length = (reader.byte() << 8) | reader.byte();
-    if (length < 1 || length > this.size) throw new StreamError("SF length");
     const attrAddress = this.address;
+    if (attrAddress >= this.size)
+      throw new StreamError("write past the screen");
+    const start = attrAddress + 1;
+    if (start >= this.size || length < 1 || start + length > this.size)
+      throw new StreamError("SF length");
+    const end = start + length;
+    const remaining = this.fields.filter((f) => f.start !== start);
+    for (const other of remaining) {
+      const otherAttr = other.start - 1;
+      const otherEnd = other.start + other.length;
+      if (attrAddress < otherEnd && otherAttr < end) {
+        throw new StreamError("overlapping SF field");
+      }
+    }
     this.put(attribute);
-    const start = (attrAddress + 1) % this.size;
-    this.fields = this.fields.filter((f) => f.start !== start);
-    this.fields.push({
+    remaining.push({
       start,
       length,
       ...(ffw !== undefined ? { ffw } : {}),
       attribute,
       modified: ffw !== undefined && (ffw & FFW_MDT) !== 0,
     });
-    this.fields.sort((a, b) => a.start - b.start);
+    remaining.sort((a, b) => a.start - b.start);
+    this.fields = remaining;
   }
 
   private writeErrorCode(reader: Reader): void {
@@ -496,7 +541,13 @@ export class Display5250 {
       const ffw = (reader.byte() << 8) | reader.byte();
       const attribute = reader.byte();
       const modified = reader.byte() === 1;
-      if (start >= this.size || length < 1 || length > this.size)
+      if (
+        start < 1 ||
+        start >= this.size ||
+        length < 1 ||
+        start + length > this.size ||
+        !isAttributeByte(attribute)
+      )
         throw new StreamError("saved field");
       fields.push({
         start,
@@ -505,6 +556,14 @@ export class Display5250 {
         attribute,
         modified,
       });
+    }
+    fields.sort((a, b) => a.start - b.start);
+    for (let i = 1; i < fields.length; i++) {
+      const prev = fields[i - 1];
+      const curr = fields[i];
+      if (prev && curr && prev.start + prev.length > curr.start - 1) {
+        throw new StreamError("overlapping saved field");
+      }
     }
     if (cursor >= this.size) throw new StreamError("saved cursor");
     this.chars.set(chars);

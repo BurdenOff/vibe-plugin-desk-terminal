@@ -5,6 +5,8 @@
  */
 import type { TerminalErrorCode } from "@burdenoff/ui-engine/terminal";
 
+import { stripControls } from "./sanitize.js";
+
 /** The desk codes this provider uses: the six terminal codes and five existing desk codes. */
 export type TerminalDeskCode =
   | TerminalErrorCode
@@ -35,5 +37,5 @@ export class TerminalDeskError extends Error {
 /** A short, single-line description of an unknown failure, for logs and `detail`. */
 export function describeFailure(err: unknown): string {
   const text = err instanceof Error ? err.message : String(err);
-  return text.replace(/[\r\n\t]+/g, " ").slice(0, 200);
+  return stripControls(text).replace(/\s+/g, " ").trim().slice(0, 200);
 }

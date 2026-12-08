@@ -33,7 +33,7 @@ import {
   startTn3270Host,
   testS3270,
 } from "./fixtures/hosts.js";
-import { tempDir } from "./helpers.js";
+import { tempDir, TEST_PUBLIC_IP, testLookup } from "./helpers.js";
 
 const PLAIN: RobotCredentialTerminal = {
   protocol: "tn3270",
@@ -48,22 +48,31 @@ const TLS: RobotCredentialTerminal = {
 };
 
 describe("s3270 strings (TM4)", () => {
-  test("quoted strings escape backslashes and quotes, so step text never ends the String() argument", () => {
-    expect(quoteS3270('a"b\\c')).toBe('"a\\"b\\\\c"');
+  test("quoted strings use \\uXXXX escapes only, so no printable text can break out of String() (TM4, H1)", () => {
+    expect(quoteS3270('a"b\\c')).toBe('"\\u0061\\u0022\\u0062\\u005c\\u0063"');
     const hostile = [
       '"); Quit("',
       "PF(3)",
       "Enter",
       '\\")Disconnect(',
+      '\\") Connect(evil:23)',
+      '\\\\") Connect(evil:23)',
+      "\\pf3\\n",
       "Connect(evil:23)",
       "a,b)c",
     ];
     for (const text of hostile) {
       const quoted = quoteS3270(text);
-      // Inside the quotes, every quote is escaped, so the argument ends only at the final quote.
+      expect(quoted).toMatch(/^"(\\u[0-9a-f]{4})*"$/);
       const inner = quoted.slice(1, -1);
-      expect(inner.replace(/\\\\/g, "").replace(/\\"/g, "")).not.toContain('"');
+      expect(inner).not.toContain('"');
+      expect(inner).not.toContain(")");
+      expect(inner).not.toContain("(");
+      expect(inner).not.toContain(";");
+      expect(inner).not.toContain(" ");
+      expect(inner).not.toContain("\\\\");
     }
+    expect(() => quoteS3270("😀")).toThrow("cannot type");
   });
 
   test("keys map to fixed actions; CTRL keys do not exist on a 3270", () => {
@@ -158,6 +167,7 @@ describe("s3270 builds without -tlsminprotocol (suite3270 before 4.2)", () => {
         settings: TLS,
         tlsMinProtocol: false,
         workDir,
+        lookup: testLookup,
         spawnProcess: fakeS3270(
           () => [STATUS_CONNECTED, "ok"],
           (args) => {
@@ -186,6 +196,7 @@ describe("s3270 builds without -tlsminprotocol (suite3270 before 4.2)", () => {
           binarySha256: sha,
           settings: TLS,
           workDir,
+          lookup: testLookup,
           spawnProcess: (command, args, env) => {
             const child = fakeS3270(() => null)(command, args, env);
             setTimeout(() => child.emit("exit", 1), 5);
@@ -340,6 +351,7 @@ describe("S3270Session with a stand-in s3270", () => {
           },
         },
         workDir,
+        lookup: testLookup,
         spawnProcess: fakeS3270(
           (line) => {
             commands.push(line);
@@ -371,10 +383,10 @@ describe("S3270Session with a stand-in s3270", () => {
     expect(seenArgs.some((a) => /script|httpd|socket/.test(a))).toBe(false);
     expect(seenArgs.at(-1)).toBe("--");
     expect(Object.keys(seenEnv).sort()).toEqual(["HOME", "LANG", "LC_ALL"]);
-    expect(commands[0]).toBe("Connect(L:mainframe.example.com:992)");
+    expect(commands[0]).toBe(`Connect(L:${TEST_PUBLIC_IP}:992)`);
 
     await session.typeText('x"); Quit("');
-    expect(commands.at(-1)).toBe('String("x\\"); Quit(\\"")');
+    expect(commands.at(-1)).toBe(`String(${quoteS3270('x"); Quit("')})`);
     await session.moveCursor(4, 15);
     expect(commands.at(-1)).toBe("MoveCursor(3,14)");
     await session.eraseToEndOfField();
@@ -411,6 +423,8 @@ describe("S3270Session with a stand-in s3270", () => {
           binarySha256: sha,
           settings,
           workDir,
+          lookup: testLookup,
+          allowPrivateAddresses: true,
           spawnProcess: fakeS3270(() => [
             `data: ${message}`,
             "L U U N N 2 24 80 0 0 0x0 0.000",
@@ -440,6 +454,8 @@ describe("S3270Session with a stand-in s3270", () => {
           binarySha256: sha,
           settings,
           workDir,
+          lookup: testLookup,
+          allowPrivateAddresses: true,
           tcpReachable: async (host, port) => {
             probed.push(`${host}:${port}`);
             return reachable;
@@ -471,10 +487,7 @@ describe("S3270Session with a stand-in s3270", () => {
     await expect(open(PLAIN, true)).rejects.toMatchObject({
       code: "TERMINAL_CONNECT_FAILED",
     });
-    expect(probed).toEqual([
-      "mainframe.example.com:992",
-      "mainframe.example.com:992",
-    ]);
+    expect(probed).toEqual([`${TEST_PUBLIC_IP}:992`, `${TEST_PUBLIC_IP}:992`]);
   });
 
   test("a named reason is used as it is, without a probe", async () => {
@@ -489,6 +502,7 @@ describe("S3270Session with a stand-in s3270", () => {
           binarySha256: sha,
           settings: TLS,
           workDir,
+          lookup: testLookup,
           tcpReachable: () => {
             throw new Error("not probed");
           },
@@ -523,6 +537,7 @@ describe("S3270Session with a stand-in s3270", () => {
           binarySha256: sha,
           settings: TLS,
           workDir,
+          lookup: testLookup,
           tcpReachable: (_host, _port, _ms, signal) => {
             probeSignal = signal;
             controller.abort();
@@ -573,6 +588,7 @@ describe("S3270Session with a stand-in s3270", () => {
           binarySha256: sha,
           settings: { ...TLS, host: "127.0.0.1", port: p },
           workDir,
+          allowPrivateAddresses: true,
           spawnProcess: fakeS3270(() => [
             "data: Connection failed:",
             "L U U N N 2 24 80 0 0 0x0 0.000",
@@ -605,6 +621,7 @@ describe("S3270Session with a stand-in s3270", () => {
         binarySha256: sha,
         settings: PLAIN,
         workDir,
+        allowPrivateAddresses: true,
         commandTimeoutMs: 300,
         spawnProcess: fakeS3270(() =>
           answered++ < 2 ? [STATUS_CONNECTED, "ok"] : null,
@@ -644,6 +661,7 @@ describe.skipIf(s3270Binary === null)(
       if (!found.ok) throw new Error(found.reason);
       return new TerminalDeskBackend({
         openers: realOpeners(found.pin, join(dataDir, "sessions")),
+        allowPrivateAddresses: true,
       });
     }
 
@@ -669,7 +687,7 @@ describe.skipIf(s3270Binary === null)(
       expect(connected.ok && connected.screen?.text).toContain(
         "FAKE TSO SIGN ON",
       );
-      const hostile = 'IB"M)(';
+      const hostile = 'IB\\"M)(';
       expect(
         (
           await run({

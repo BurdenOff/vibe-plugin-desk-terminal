@@ -6,9 +6,27 @@
 import type {
   TerminalKey,
   TerminalProtocol,
+  TerminalScreenText,
+  TerminalTarget,
 } from "@burdenoff/ui-engine/terminal";
 
-import type { ScreenSnapshot } from "./screen.js";
+import type { ScreenField, ScreenSnapshot } from "./screen.js";
+
+/** Guard verified against the live screen immediately before writing a secret (H3). */
+export interface SecretWriteGuard {
+  expectedScreen: TerminalScreenText;
+  target: TerminalTarget;
+  /** Host-update revision captured before secret resolution, when supported. */
+  expectedRevision?: number;
+  /** Expected cursor position on the screen right before writing. */
+  cursor: { row: number; col: number };
+  /** Whether the screen is formatted (3270/5250) or unformatted (VT). */
+  formatted: boolean;
+  /** Expected target field geometry and protection/visibility attributes (formatted screens). */
+  field?: ScreenField;
+  /** Position where the secret write begins on formatted screens. */
+  at?: { row: number; col: number };
+}
 
 export interface TerminalSession {
   readonly protocol: TerminalProtocol;
@@ -26,6 +44,11 @@ export interface TerminalSession {
   eraseToEndOfField(): Promise<void>;
   /** Press one key from the fixed list. */
   pressKey(key: TerminalKey): Promise<void>;
+  /**
+   * Optional guarded secret write that verifies the live screen state
+   * immediately before writing the secret (H3).
+   */
+  secretWrite?(guard: SecretWriteGuard, secret: string): Promise<void>;
   /** End the session and release everything it holds. Safe to call twice. */
   close(): Promise<void>;
 }

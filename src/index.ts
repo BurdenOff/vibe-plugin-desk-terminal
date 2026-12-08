@@ -44,7 +44,7 @@ import { createLifecycleHooks } from "@vibecontrols/plugin-sdk/lifecycle";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 import { type SessionOpeners, TerminalDeskBackend } from "./backend.js";
-import { ownerHostCheck } from "./hosts.js";
+import { ownerHostCheck, type DnsLookup } from "./hosts.js";
 import { findPinnedS3270, type S3270Pin } from "./s3270-binary.js";
 import { S3270Session } from "./s3270.js";
 import { openSsh } from "./ssh.js";
@@ -114,7 +114,7 @@ export function realOpeners(
   return {
     ...(pin
       ? {
-          tn3270: (settings, timeoutMs, signal) => {
+          tn3270: (settings, timeoutMs, signal, destination) => {
             mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
             return S3270Session.open(
               {
@@ -123,6 +123,12 @@ export function realOpeners(
                 tlsMinProtocol: pin.tlsMinProtocol,
                 settings,
                 workDir: sessionDir,
+                ...(destination
+                  ? {
+                      resolvedAddress: destination.address,
+                      allowPrivateAddresses: destination.allowPrivate,
+                    }
+                  : {}),
               },
               timeoutMs,
               signal,
@@ -130,9 +136,19 @@ export function realOpeners(
           },
         }
       : {}),
-    tn5250: (settings, timeoutMs, signal) =>
-      Tn5250Session.open({ settings, timeoutMs, signal }),
-    ssh: async (settings, login, timeoutMs, signal) => {
+    tn5250: (settings, timeoutMs, signal, destination) =>
+      Tn5250Session.open({
+        settings,
+        timeoutMs,
+        signal,
+        ...(destination
+          ? {
+              resolvedAddress: destination.address,
+              allowPrivateAddresses: destination.allowPrivate,
+            }
+          : {}),
+      }),
+    ssh: async (settings, login, timeoutMs, signal, destination) => {
       const channel = await openSsh({
         host: settings.host,
         port: settings.port,
@@ -144,6 +160,12 @@ export function realOpeners(
         rows: VT_ROWS,
         timeoutMs,
         signal,
+        ...(destination
+          ? {
+              resolvedAddress: destination.address,
+              allowPrivateAddresses: destination.allowPrivate,
+            }
+          : {}),
       });
       return new VtSession({
         protocol: "ssh",
@@ -152,7 +174,7 @@ export function realOpeners(
         rows: VT_ROWS,
       });
     },
-    telnet: async (settings, timeoutMs, signal) => {
+    telnet: async (settings, timeoutMs, signal, destination) => {
       const channel = await openTelnetVt({
         settings,
         term: settings.terminalModel ?? DEFAULT_TERM,
@@ -160,6 +182,12 @@ export function realOpeners(
         rows: VT_ROWS,
         timeoutMs,
         signal,
+        ...(destination
+          ? {
+              resolvedAddress: destination.address,
+              allowPrivateAddresses: destination.allowPrivate,
+            }
+          : {}),
       });
       return new VtSession({
         protocol: "telnet",
@@ -176,6 +204,8 @@ export interface DeskTerminalPluginOptions {
   openers?: SessionOpeners;
   /** Replaces the s3270 lookup. Tests only. */
   findS3270?: typeof findPinnedS3270;
+  /** Replaces DNS lookup. Tests only. */
+  lookup?: DnsLookup;
   /** Replaces the kill switch poll interval. Tests only. */
   killSwitchPollMs?: number;
 }
@@ -226,6 +256,7 @@ export function createDeskTerminalPlugin(
               joinPath(ctx.dataDir, "sessions"),
             ),
           ...(hostCheck ? { hostCheck } : {}),
+          ...(options.lookup ? { lookup: options.lookup } : {}),
           killSwitchEngaged: () => manager()?.killSwitchEngaged === true,
           onEvent: (event) =>
             event.kind === "opened"
@@ -285,6 +316,12 @@ export default createPlugin;
 
 export {
   DEFAULT_CONNECT_TIMEOUT_MS,
+  DEFAULT_MAX_QUEUED_ACTIONS,
+  DEFAULT_MAX_RETAINED_SECRET_BYTES,
+  DEFAULT_MAX_RETAINED_SECRETS,
+  DEFAULT_MAX_SESSIONS,
+  DEFAULT_MAX_TOTAL_QUEUED_ACTIONS,
+  DEFAULT_SECRET_RETENTION_MS,
   type SessionOpeners,
   type SshLogin,
   TERMINAL_DESK_CONTRACT_VERSION,
@@ -302,7 +339,23 @@ export {
   type TerminalSessionEvent,
 } from "./backend.js";
 export { type TerminalDeskCode, TerminalDeskError } from "./errors.js";
-export { hostAllowed, ownerHostCheck, parseAllowedHosts } from "./hosts.js";
+export {
+  canonicalizeIp,
+  defaultDnsLookup,
+  type DnsLookup,
+  hostAllowed,
+  type HostEntry,
+  isRestrictedIp,
+  type LookupRecord,
+  ownerHostCheck,
+  parseAllowedHosts,
+  type ResolvedDestination,
+  resolveDestination,
+} from "./hosts.js";
 export { KNOWN_S3270_SHA256, type S3270Pin } from "./s3270-binary.js";
-export type { ScreenField, ScreenSnapshot } from "./screen.js";
-export type { TerminalSession } from "./session.js";
+export type {
+  ScreenField,
+  ScreenSnapshot,
+  SecretEchoAnchor,
+} from "./screen.js";
+export type { SecretWriteGuard, TerminalSession } from "./session.js";

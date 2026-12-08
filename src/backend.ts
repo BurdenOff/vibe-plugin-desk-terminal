@@ -13,18 +13,23 @@
  *   turns it into the `robotcredential` settings, checked again with the
  *   engine's schema (TLS verification cannot be turned off, telnet needs
  *   `allowPlaintext`, SSH needs a pinned host key).
- * - The host is checked with the caller's policy hook and the machine's own
- *   hook before anything is opened (TM7).
- * - `secret_fill` types a one-time secret only on a screen that shows
- *   `expectedScreen`, and on a 3270 or 5250 screen only into a non-display
- *   input field (TM1). A typed secret is masked in every later read of the
- *   session, which covers a VT host that echoes it.
+ * - The host is resolved to canonical numeric IP address(es), restricted IP
+ *   ranges (loopback, link-local/metadata, RFC1918, ULA, CGNAT) are rejected
+ *   unless explicitly permitted by policy/allowlist, and both the caller's
+ *   policy hook and the machine's hook see the resolved addresses before a
+ *   pinned IP is dialed (TM7, H2).
+ * - `secret_fill` validates the screen and target before resolving the secret,
+ *   then re-verifies screen revision, marker, cursor, and non-display input
+ *   field attributes on the live screen immediately before writing (TM1, H3).
+ *   Typed secrets are retained in bounded, expiring byte buffers, masked
+ *   including partial/clipped echoes, and zeroed on eviction or close (M1).
  * - Step text with a control character is refused (TM4); screen text is read
  *   with control characters removed (TM5).
+ * - Admission is bounded by global session and action queue caps; a single
+ *   absolute connect deadline covers hooks, DNS, and protocol setup; queued
+ *   cancellations register immediately; and disconnect bypasses the queue (M4).
  * - A session closes on `disconnect`, when its action is cancelled, on the
- *   kill switch, after the idle timeout and when the plugin stops (TM6). The
- *   same events end a connect that is still opening: every connect is tracked
- *   from its start, and one that was ended never hands out its session.
+ *   kill switch, after the idle timeout and when the plugin stops (TM6).
  */
 import {
   checkTerminalActionForDesk,
@@ -45,18 +50,28 @@ import {
   TerminalDeskError,
   type TerminalDeskCode,
 } from "./errors.js";
-import { isTlsServerName } from "./hosts.js";
+import {
+  isTlsServerName,
+  ownerEntriesOf,
+  resolveDestination,
+  type DnsLookup,
+  type HostEntry,
+  type ResolvedDestination,
+} from "./hosts.js";
 import { hasControls } from "./sanitize.js";
 import {
+  fieldAt,
   maskSecrets,
   resolveTarget,
   roomInField,
   screenHasText,
   screenText,
   textAt,
+  type ScreenField,
   type ScreenSnapshot,
+  type SecretEchoAnchor,
 } from "./screen.js";
-import type { TerminalSession } from "./session.js";
+import type { SecretWriteGuard, TerminalSession } from "./session.js";
 import { isPlaintext } from "./transport.js";
 
 /** The desk contract version the terminal kind needs (contracts README section 61.2). */
@@ -64,6 +79,24 @@ export const TERMINAL_DESK_CONTRACT_VERSION = 3;
 
 /** Default connect timeout when the step sets none. */
 export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+
+/** Default global cap on concurrent active/opening sessions (M4). */
+export const DEFAULT_MAX_SESSIONS = 16;
+
+/** Default per-session cap on queued actions (M4). */
+export const DEFAULT_MAX_QUEUED_ACTIONS = 32;
+
+/** Default global cap on queued actions across all sessions (M4). */
+export const DEFAULT_MAX_TOTAL_QUEUED_ACTIONS = 128;
+
+/** Default cap on retained secret entries per session (M1). */
+export const DEFAULT_MAX_RETAINED_SECRETS = 8;
+
+/** Default cap on retained secret bytes per session (M1). */
+export const DEFAULT_MAX_RETAINED_SECRET_BYTES = 4_096;
+
+/** Default lifetime of a retained secret buffer before automatic zeroing/eviction (M1). */
+export const DEFAULT_SECRET_RETENTION_MS = 5 * 60_000;
 
 /**
  * How long a disconnect, a replacing connect, the kill switch or a stop waits
@@ -77,6 +110,10 @@ export interface TerminalHost {
   protocol: TerminalProtocol;
   host: string;
   port: number;
+  /** Primary canonical numeric destination IP address once resolved (H2). */
+  resolvedAddress?: string;
+  /** All canonical numeric IP addresses returned for the host (H2). */
+  resolvedAddresses?: readonly string[];
 }
 
 /** A host check: true lets the connection open (document 30 TM7). */
@@ -107,22 +144,26 @@ export interface SessionOpeners {
     settings: RobotCredentialTerminal,
     timeoutMs: number,
     signal: AbortSignal,
+    destination?: ResolvedDestination,
   ) => Promise<TerminalSession>;
   tn5250: (
     settings: RobotCredentialTerminal,
     timeoutMs: number,
     signal: AbortSignal,
+    destination?: ResolvedDestination,
   ) => Promise<TerminalSession>;
   ssh: (
     settings: RobotCredentialTerminal,
     login: SshLogin,
     timeoutMs: number,
     signal: AbortSignal,
+    destination?: ResolvedDestination,
   ) => Promise<TerminalSession>;
   telnet: (
     settings: RobotCredentialTerminal,
     timeoutMs: number,
     signal: AbortSignal,
+    destination?: ResolvedDestination,
   ) => Promise<TerminalSession>;
 }
 
@@ -194,11 +235,27 @@ export interface TerminalDeskBackendOptions {
   openers: SessionOpeners;
   /** The machine's own host check (owner configuration), applied with the caller's. */
   hostCheck?: TerminalHostCheck;
+  /** Injectable DNS lookup for host-to-IP resolution (H2). */
+  lookup?: DnsLookup;
+  /** Explicitly permit loopback/private/link-local/ULA/CGNAT destinations (default false). */
+  allowPrivateAddresses?: boolean;
+  /** Maximum concurrent active/opening sessions globally (default 16, M4). */
+  maxSessions?: number;
+  /** Maximum queued actions per session (default 32, M4). */
+  maxQueuedActions?: number;
+  /** Maximum queued actions across all sessions (default 128, M4). */
+  maxTotalQueuedActions?: number;
+  /** Maximum retained secrets per session for echo masking (default 8, M1). */
+  maxRetainedSecrets?: number;
+  /** Maximum total retained secret bytes per session (default 4096, M1). */
+  maxRetainedSecretBytes?: number;
+  /** Lifetime in ms of retained secret buffers before eviction and zeroing (M1). */
+  secretRetentionMs?: number;
   /** Whether the machine's kill switch is engaged; checked before each action. */
   killSwitchEngaged?: () => boolean;
   /** Replaces the bound on waiting for a connect that was ended. Tests only. */
   endedConnectWaitMs?: number;
-  /** Replaces timers. Tests only. */
+  /** Replaces idle timers. Tests only. */
   setTimer?: (callback: () => void, ms: number) => { cancel(): void };
   /** Called for each session that opens or closes. Never given screen text or secrets. */
   onEvent?: (event: TerminalSessionEvent) => void;
@@ -217,28 +274,47 @@ export type TerminalCloseReason =
   | "host"
   | "shutdown";
 
+interface SecretRecord {
+  /** UTF-8 bytes so memory can be explicitly zeroed on eviction or close (M1). */
+  bytes: Uint8Array;
+  /** Entry position on an unformatted (VT) screen for short partial-echo masking. */
+  vtAnchor?: { row: number; col: number };
+  /** Epoch ms when this secret record expires. */
+  expiresAt: number;
+}
+
 interface Entry {
   session: TerminalSession;
   protocol: TerminalProtocol;
-  secrets: string[];
+  secrets: SecretRecord[];
   idleMs: number;
   timer: { cancel(): void } | null;
   /** Serialises the actions of one session. */
   queue: Promise<unknown>;
+  /** Number of actions currently queued or running on this session. */
+  queuedCount: number;
 }
 
 /** A `terminal.connect` in flight, from its start until its first screen is read. */
 interface ConnectAttempt {
   key: string;
   controller: AbortController;
+  /** Absolute epoch ms deadline covering hooks, DNS, connect, and first screen (M4). */
+  deadline: number;
   /** Why the attempt was ended, once it was. */
   ended: TerminalCloseReason | null;
+  /** True when the attempt ended specifically because the connect deadline expired. */
+  timedOut: boolean;
   /** Resolves when the attempt is over and holds no untracked session. */
   settled: Promise<void>;
 }
 
 /** The caller key: printable, 1 to 200 characters. */
 const SESSION_KEY_PATTERN = /^[\x21-\x7e]{1,200}$/;
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8");
+
 /** An SSH user name: 1 to 128 characters, no white space and no control character. */
 function validUsername(value: unknown): value is string {
   return (
@@ -256,6 +332,13 @@ function defaultTimer(callback: () => void, ms: number): { cancel(): void } {
   return { cancel: () => clearTimeout(handle) };
 }
 
+function stripBrackets(host: string): string {
+  const trimmed = host.trim();
+  return trimmed.startsWith("[") && trimmed.endsWith("]")
+    ? trimmed.slice(1, -1)
+    : trimmed;
+}
+
 export class TerminalDeskBackend {
   private readonly sessions = new Map<string, Entry>();
   private readonly attempts = new Set<ConnectAttempt>();
@@ -263,10 +346,38 @@ export class TerminalDeskBackend {
     callback: () => void,
     ms: number,
   ) => { cancel(): void };
+  private readonly maxSessions: number;
+  private readonly maxQueuedActions: number;
+  private readonly maxTotalQueuedActions: number;
+  private readonly maxRetainedSecrets: number;
+  private readonly maxRetainedSecretBytes: number;
+  private readonly secretRetentionMs: number;
+  private totalQueuedActions = 0;
   private stopped = false;
 
   constructor(private readonly options: TerminalDeskBackendOptions) {
     this.setTimer = options.setTimer ?? defaultTimer;
+    this.maxSessions = Math.max(1, options.maxSessions ?? DEFAULT_MAX_SESSIONS);
+    this.maxQueuedActions = Math.max(
+      1,
+      options.maxQueuedActions ?? DEFAULT_MAX_QUEUED_ACTIONS,
+    );
+    this.maxTotalQueuedActions = Math.max(
+      1,
+      options.maxTotalQueuedActions ?? DEFAULT_MAX_TOTAL_QUEUED_ACTIONS,
+    );
+    this.maxRetainedSecrets = Math.max(
+      1,
+      options.maxRetainedSecrets ?? DEFAULT_MAX_RETAINED_SECRETS,
+    );
+    this.maxRetainedSecretBytes = Math.max(
+      1,
+      options.maxRetainedSecretBytes ?? DEFAULT_MAX_RETAINED_SECRET_BYTES,
+    );
+    this.secretRetentionMs = Math.max(
+      1,
+      options.secretRetentionMs ?? DEFAULT_SECRET_RETENTION_MS,
+    );
   }
 
   /** The protocols this desk speaks: TN3270 only with a pinned `s3270`. */
@@ -356,9 +467,8 @@ export class TerminalDeskBackend {
   }
 
   /**
-   * Run a connect as a tracked attempt. A newer connect for the same key ends
-   * the older ones before it does anything else, so at most one attempt per
-   * key can still hand out a session.
+   * Run a connect as a tracked attempt with one absolute deadline across
+   * hooks, DNS resolution, protocol connect, and first screen read (M4).
    */
   private async connect(
     key: string,
@@ -366,17 +476,44 @@ export class TerminalDeskBackend {
     context: TerminalActContext,
   ): Promise<TerminalActResult> {
     const earlier = this.attemptsFor(key);
+    const activeKeys = new Set<string>(this.sessions.keys());
+    for (const active of this.attempts) activeKeys.add(active.key);
+    if (
+      (!activeKeys.has(key) && activeKeys.size >= this.maxSessions) ||
+      this.attempts.size >= this.maxSessions * 2
+    ) {
+      throw new TerminalDeskError(
+        "DESK_UNAVAILABLE",
+        "The maximum number of terminal sessions is already open",
+        { reason: "max_sessions" },
+      );
+    }
+    const timeoutMs = action.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
     const { promise: settled, resolve: settle } = Promise.withResolvers<void>();
     const attempt: ConnectAttempt = {
       key,
       controller: new AbortController(),
+      deadline,
       ended: null,
+      timedOut: false,
       settled,
     };
     this.attempts.add(attempt);
     const onAbort = () => endAttempt(attempt, "cancelled");
     if (context.signal?.aborted) onAbort();
     else context.signal?.addEventListener("abort", onAbort, { once: true });
+    const deadlineHandle = setTimeout(
+      () => {
+        if (!attempt.ended) {
+          attempt.timedOut = true;
+          endAttempt(attempt, "host");
+        }
+      },
+      Math.max(0, timeoutMs),
+    );
+    if (typeof deadlineHandle === "object" && "unref" in deadlineHandle)
+      deadlineHandle.unref();
     try {
       const current = this.sessions.get(key);
       await Promise.all([
@@ -386,8 +523,9 @@ export class TerminalDeskBackend {
       return await this.openSession(attempt, action, context);
     } catch (err) {
       // An opener reports an abort in its own words; say why it was ended.
-      throw attempt.ended ? connectEnded(attempt.ended) : err;
+      throw attempt.ended ? connectEnded(attempt) : err;
     } finally {
+      clearTimeout(deadlineHandle);
       context.signal?.removeEventListener("abort", onAbort);
       this.attempts.delete(attempt);
       settle();
@@ -417,11 +555,20 @@ export class TerminalDeskBackend {
     clearTimeout(timer);
   }
 
-  /** Refuse a connect that was ended, or that the kill switch now forbids. */
+  /** Refuse a connect that was ended, timed out, or that the kill switch now forbids. */
   private checkAttempt(attempt: ConnectAttempt): void {
     if (!attempt.ended && this.options.killSwitchEngaged?.())
       endAttempt(attempt, "kill_switch");
-    if (attempt.ended) throw connectEnded(attempt.ended);
+    if (!attempt.ended && Date.now() >= attempt.deadline) {
+      attempt.timedOut = true;
+      endAttempt(attempt, "host");
+    }
+    if (attempt.ended) throw connectEnded(attempt);
+  }
+
+  private remainingConnectMs(attempt: ConnectAttempt): number {
+    this.checkAttempt(attempt);
+    return Math.max(1, attempt.deadline - Date.now());
   }
 
   private async openSession(
@@ -432,10 +579,11 @@ export class TerminalDeskBackend {
     const { key } = attempt;
     const signal = attempt.controller.signal;
     this.checkAttempt(attempt);
-    const connection = await context.resolveConnection(
-      action.connectionRef,
-      signal,
+    const connection = await raceAttempt(
+      context.resolveConnection(action.connectionRef, signal),
+      attempt,
     );
+    this.checkAttempt(attempt);
     if (!connection) {
       throw new TerminalDeskError(
         "TERMINAL_CONNECT_FAILED",
@@ -464,19 +612,20 @@ export class TerminalDeskBackend {
     const settings = parsed.value;
     const serverName = settings.tls?.serverName;
     if (
-      serverName !== undefined &&
       (settings.protocol === "tn3270" || settings.protocol === "tn5250") &&
-      !isPlaintext(settings) &&
-      !isTlsServerName(serverName)
+      !isPlaintext(settings)
     ) {
-      // `s3270 -accepthostname` reads `any` as "skip the name check" and
-      // `DNS:`/`IP:` as prefixes, so only a plain host name or IP address
-      // is accepted: certificate verification can never be turned off (TM2).
-      throw new TerminalDeskError(
-        "UNSUPPORTED_ON_DESK",
-        "The connection's TLS server name is not a host name",
-        { reason: "CONNECTION_SETTINGS", issues: "tls.serverName" },
-      );
+      const tlsIdentity = serverName ?? stripBrackets(settings.host);
+      if (!isTlsServerName(tlsIdentity)) {
+        // `s3270 -accepthostname` reads `any` as "skip the name check" and
+        // `DNS:`/`IP:` as prefixes, so only a plain host name or IP address
+        // is accepted: certificate verification can never be turned off (TM2).
+        throw new TerminalDeskError(
+          "UNSUPPORTED_ON_DESK",
+          "The connection's TLS server name is not a host name",
+          { reason: "CONNECTION_SETTINGS", issues: "tls.serverName" },
+        );
+      }
     }
     if (!this.protocols().includes(settings.protocol)) {
       throw new TerminalDeskError(
@@ -487,30 +636,62 @@ export class TerminalDeskBackend {
         },
       );
     }
+
+    // Resolve destination IP(s) and block restricted ranges unless explicitly permitted
+    // by EVERY configured allow-list policy layer (intersection, never union; H2).
+    const explicitAllowLayers: Array<readonly HostEntry[]> = [];
+    if (this.options.hostCheck) {
+      explicitAllowLayers.push(ownerEntriesOf(this.options.hostCheck) ?? []);
+    }
+    const callerEntries = ownerEntriesOf(context.checkHost);
+    if (callerEntries !== undefined) {
+      explicitAllowLayers.push(callerEntries);
+    }
+    const destination = await resolveDestination({
+      host: settings.host,
+      port: settings.port,
+      timeoutMs: this.remainingConnectMs(attempt),
+      signal,
+      ...(this.options.lookup ? { lookup: this.options.lookup } : {}),
+      ...(this.options.allowPrivateAddresses
+        ? { allowPrivateAddresses: true }
+        : {}),
+      ...(explicitAllowLayers.length > 0 ? { explicitAllowLayers } : {}),
+    });
+
     const host: TerminalHost = {
       protocol: settings.protocol,
       host: settings.host,
       port: settings.port,
+      resolvedAddress: destination.address,
+      resolvedAddresses: destination.addresses,
     };
     for (const check of [context.checkHost, this.options.hostCheck]) {
-      if (check && !(await check(host))) {
-        throw new TerminalDeskError(
-          "URL_BLOCKED",
-          "The robot is not allowed to reach this host",
-          {
-            reason: "HOST_NOT_ALLOWED",
-          },
+      if (check) {
+        this.checkAttempt(attempt);
+        const allowed = await raceAttempt(
+          Promise.resolve(check(host)),
+          attempt,
         );
+        if (!allowed) {
+          throw new TerminalDeskError(
+            "URL_BLOCKED",
+            "The robot is not allowed to reach this host",
+            {
+              reason: "HOST_NOT_ALLOWED",
+            },
+          );
+        }
       }
     }
     this.checkAttempt(attempt);
-    const timeoutMs = action.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     const session = await this.open(
       settings,
       connection,
-      timeoutMs,
+      attempt,
       signal,
       context,
+      destination,
     );
     try {
       this.checkAttempt(attempt);
@@ -529,6 +710,7 @@ export class TerminalDeskBackend {
       idleMs: idleSeconds * 1000,
       timer: null,
       queue: Promise.resolve(),
+      queuedCount: 0,
     };
     this.sessions.set(key, entry);
     this.touch(key, entry);
@@ -542,7 +724,7 @@ export class TerminalDeskBackend {
     };
     signal.addEventListener("abort", () => void closeNow(), { once: true });
     try {
-      const screen = await this.view(entry);
+      const screen = await raceAttempt(this.view(entry), attempt);
       this.checkAttempt(attempt);
       return {
         ok: true,
@@ -560,11 +742,13 @@ export class TerminalDeskBackend {
   private async open(
     settings: RobotCredentialTerminal,
     connection: TerminalConnection,
-    timeoutMs: number,
+    attempt: ConnectAttempt,
     signal: AbortSignal,
     context: TerminalActContext,
+    destination: ResolvedDestination,
   ): Promise<TerminalSession> {
     const { openers } = this.options;
+    const timeoutMs = this.remainingConnectMs(attempt);
     switch (settings.protocol) {
       case "tn3270":
         if (!openers.tn3270)
@@ -572,11 +756,11 @@ export class TerminalDeskBackend {
             "UNSUPPORTED_ON_DESK",
             "This desk does not speak tn3270",
           );
-        return openers.tn3270(settings, timeoutMs, signal);
+        return openers.tn3270(settings, timeoutMs, signal, destination);
       case "tn5250":
-        return openers.tn5250(settings, timeoutMs, signal);
+        return openers.tn5250(settings, timeoutMs, signal, destination);
       case "telnet":
-        return openers.telnet(settings, timeoutMs, signal);
+        return openers.telnet(settings, timeoutMs, signal, destination);
       case "ssh": {
         const username = connection.username;
         if (!validUsername(username)) {
@@ -597,9 +781,9 @@ export class TerminalDeskBackend {
             },
           );
         }
-        const secret = await context.resolveSecret(
-          connection.credentialSecretRef,
-          signal,
+        const secret = await raceAttempt(
+          context.resolveSecret(connection.credentialSecretRef, signal),
+          attempt,
         );
         if (secret === null || secret.length === 0) {
           throw new TerminalDeskError(
@@ -616,7 +800,13 @@ export class TerminalDeskBackend {
         const login: SshLogin = isKey
           ? { username, privateKey: secret }
           : { username, password: secret };
-        return openers.ssh(settings, login, timeoutMs, signal);
+        return openers.ssh(
+          settings,
+          login,
+          this.remainingConnectMs(attempt),
+          signal,
+          destination,
+        );
       }
     }
   }
@@ -627,12 +817,13 @@ export class TerminalDeskBackend {
     context: TerminalActContext,
   ): Promise<TerminalActResult> {
     const entry = this.sessions.get(key);
-    // A disconnect also ends a connect of this run that is still opening. The
-    // entry is read first, so a connect sent after the disconnect is kept.
-    if (action.type === "terminal.disconnect")
+    // Disconnect ends in-flight connects and bypasses the action queue (M4).
+    if (action.type === "terminal.disconnect") {
       await this.endAttempts(this.attemptsFor(key), "disconnect");
+      if (entry) await this.closeSession(key, entry, "disconnect");
+      return { ok: true };
+    }
     if (!entry) {
-      if (action.type === "terminal.disconnect") return { ok: true };
       throw new TerminalDeskError(
         "DESK_UNAVAILABLE",
         "No terminal session is open for this run",
@@ -641,8 +832,34 @@ export class TerminalDeskBackend {
         },
       );
     }
+    const signal = context.signal;
+    if (signal?.aborted) {
+      await this.closeSession(key, entry, "cancelled");
+      throw cancelled();
+    }
+    if (
+      entry.queuedCount >= this.maxQueuedActions ||
+      this.totalQueuedActions >= this.maxTotalQueuedActions
+    ) {
+      throw new TerminalDeskError(
+        "DESK_UNAVAILABLE",
+        "Too many queued terminal actions",
+        { reason: "queue_full" },
+      );
+    }
+    // Register cancellation immediately while the action waits in the queue (M4).
+    const onQueuedAbort = () => void this.closeSession(key, entry, "cancelled");
+    signal?.addEventListener("abort", onQueuedAbort, { once: true });
+    entry.queuedCount++;
+    this.totalQueuedActions++;
     // Actions on one session run one after the other.
-    const run = entry.queue.then(() => this.runOn(key, entry, action, context));
+    const run = entry.queue
+      .then(() => this.runOn(key, entry, action, context))
+      .finally(() => {
+        signal?.removeEventListener("abort", onQueuedAbort);
+        entry.queuedCount = Math.max(0, entry.queuedCount - 1);
+        this.totalQueuedActions = Math.max(0, this.totalQueuedActions - 1);
+      });
     entry.queue = run.catch(() => undefined);
     return run;
   }
@@ -661,7 +878,6 @@ export class TerminalDeskBackend {
     }
     if (this.sessions.get(key) !== entry) {
       // Closed or replaced while this action waited its turn.
-      if (action.type === "terminal.disconnect") return { ok: true };
       throw new TerminalDeskError(
         "DESK_UNAVAILABLE",
         "The terminal session was closed before this action ran",
@@ -763,50 +979,25 @@ export class TerminalDeskBackend {
     target: TerminalTarget,
     secret: boolean,
   ): Promise<number | undefined> {
-    const snapshot = await entry.session.snapshot();
-    const resolved = resolveTarget(snapshot, target);
-    if (!snapshot.formatted) {
-      if ("position" in target && target.position.row !== snapshot.cursor.row) {
-        throw new TerminalDeskError(
-          secret ? "TERMINAL_SECRET_FIELD_MISMATCH" : "TARGET_NOT_FOUND",
-          "On a VT screen, text is typed at the cursor; the position is not on the cursor's row",
-          { reason: "VT_CURSOR_ROW" },
-        );
-      }
-      return undefined;
-    }
-    const field = resolved.field;
-    if (!field || field.protected) {
-      throw new TerminalDeskError(
-        secret ? "TERMINAL_SECRET_FIELD_MISMATCH" : "TARGET_NOT_FOUND",
-        "The target is not an input field",
-        { reason: "NOT_AN_INPUT_FIELD" },
-      );
-    }
-    if (secret && !field.hidden) {
-      throw new TerminalDeskError(
-        "TERMINAL_SECRET_FIELD_MISMATCH",
-        "The robot did not type the password: the field would show it",
-        { reason: "FIELD_IS_DISPLAYED" },
-      );
-    }
-    // A field locator types from the field's start; a position or text types where it points.
-    const at =
-      "field" in target
-        ? { row: field.row, col: field.col }
-        : { row: resolved.row, col: resolved.col };
-    await entry.session.moveCursor(at.row, at.col);
+    const snapshot = await this.masked(entry);
+    const checked = validateTargetOnSnapshot(snapshot, target, secret);
+    if (!snapshot.formatted || !checked.at) return undefined;
+    await entry.session.moveCursor(checked.at.row, checked.at.col);
     if (secret || "field" in target) await entry.session.eraseToEndOfField();
-    return roomInField(snapshot, field, at.row, at.col);
+    return checked.room;
   }
 
-  /** TM1: only on the expected screen, only into a non-display input field (or at a VT prompt), never echoed back. */
+  /**
+   * TM1 + H3: validate marker and target on one snapshot before resolving the
+   * secret, then re-verify screen revision, marker, field attributes, and
+   * cursor position on the live screen immediately before writing.
+   */
   private async secretFill(
     entry: Entry,
     action: Extract<TerminalAction, { type: "terminal.secret_fill" }>,
     context: TerminalActContext,
   ): Promise<void> {
-    const before = await entry.session.snapshot();
+    const before = await this.masked(entry);
     if (!screenHasText(before, action.expectedScreen)) {
       throw new TerminalDeskError(
         "TERMINAL_SECRET_FIELD_MISMATCH",
@@ -814,21 +1005,7 @@ export class TerminalDeskBackend {
         { reason: "EXPECTED_SCREEN_ABSENT" },
       );
     }
-    let room: number | undefined;
-    try {
-      room = await this.placeCursor(entry, action.target, true);
-    } catch (err) {
-      if (err instanceof TerminalDeskError && err.code === "TARGET_NOT_FOUND") {
-        throw new TerminalDeskError(
-          "TERMINAL_SECRET_FIELD_MISMATCH",
-          "The robot did not type the password: the field was not found",
-          {
-            reason: "FIELD_NOT_FOUND",
-          },
-        );
-      }
-      throw err;
-    }
+    const precheck = validateTargetForSecret(before, action.target);
     const secret = await context.resolveSecret(
       action.secretRef,
       context.signal,
@@ -851,7 +1028,7 @@ export class TerminalDeskBackend {
         },
       );
     }
-    if (room !== undefined && secret.length > room) {
+    if (precheck.room !== undefined && secret.length > precheck.room) {
       // 3270 would carry the rest into the next input field, which may be displayed.
       throw new TerminalDeskError(
         "TERMINAL_SECRET_FIELD_MISMATCH",
@@ -859,9 +1036,62 @@ export class TerminalDeskBackend {
         { reason: "SECRET_LONGER_THAN_FIELD" },
       );
     }
-    // Remember it first, so even an echo that arrives during the write is masked.
-    entry.secrets.push(secret);
-    await entry.session.typeText(secret);
+
+    // Re-verify live screen state AFTER resolving the secret (H3).
+    const afterResolve = await this.masked(entry);
+    verifyLiveScreenMatches(
+      before,
+      afterResolve,
+      action,
+      precheck,
+      secret.length,
+    );
+
+    const guard: SecretWriteGuard = {
+      expectedScreen: action.expectedScreen,
+      target: action.target,
+      ...(before.revision !== undefined
+        ? { expectedRevision: before.revision }
+        : {}),
+      cursor: precheck.at ?? before.cursor,
+      formatted: before.formatted,
+      ...(precheck.field ? { field: precheck.field } : {}),
+      ...(precheck.at ? { at: precheck.at } : {}),
+    };
+
+    const vtAnchor = before.formatted
+      ? undefined
+      : { row: afterResolve.cursor.row, col: afterResolve.cursor.col };
+
+    // Remember the secret in bounded byte storage before writing so even an
+    // echo that arrives during the write is masked (M1).
+    const record = this.retainSecret(entry, secret, vtAnchor);
+    let mayHaveWritten = false;
+    try {
+      if (entry.session.secretWrite) {
+        mayHaveWritten = true;
+        await entry.session.secretWrite(guard, secret);
+        return;
+      }
+      if (before.formatted && precheck.at && precheck.field) {
+        await entry.session.moveCursor(precheck.at.row, precheck.at.col);
+        await entry.session.eraseToEndOfField();
+      }
+      // Final live check immediately before writing (H3).
+      const preWrite = await this.masked(entry);
+      verifyPreWriteSnapshot(before, preWrite, action, precheck, secret.length);
+      mayHaveWritten = true;
+      await entry.session.typeText(secret);
+    } catch (err) {
+      const preWriteRejection =
+        err instanceof TerminalDeskError &&
+        (err.code === "TERMINAL_SECRET_FIELD_MISMATCH" ||
+          err.detail?.reason === "CODE_PAGE_CHARACTER");
+      if (!mayHaveWritten || preWriteRejection) {
+        this.evictSecretRecord(entry, record);
+      }
+      throw err;
+    }
   }
 
   private async waitFor(
@@ -896,9 +1126,94 @@ export class TerminalDeskBackend {
     }
   }
 
+  private retainSecret(
+    entry: Entry,
+    secret: string,
+    vtAnchor?: { row: number; col: number },
+  ): SecretRecord {
+    const now = Date.now();
+    this.pruneSecrets(entry, now);
+    const encoded = textEncoder.encode(secret);
+    let bytes: Uint8Array;
+    if (encoded.byteLength > this.maxRetainedSecretBytes) {
+      bytes = encoded.slice(0, this.maxRetainedSecretBytes);
+      encoded.fill(0);
+    } else {
+      bytes = encoded;
+    }
+    let totalBytes = entry.secrets.reduce(
+      (sum, rec) => sum + rec.bytes.byteLength,
+      0,
+    );
+    while (
+      entry.secrets.length > 0 &&
+      (entry.secrets.length >= this.maxRetainedSecrets ||
+        totalBytes + bytes.byteLength > this.maxRetainedSecretBytes)
+    ) {
+      const oldest = entry.secrets.shift();
+      if (oldest) {
+        totalBytes -= oldest.bytes.byteLength;
+        oldest.bytes.fill(0);
+      }
+    }
+    const record: SecretRecord = {
+      bytes,
+      ...(vtAnchor ? { vtAnchor } : {}),
+      expiresAt: now + this.secretRetentionMs,
+    };
+    entry.secrets.push(record);
+    return record;
+  }
+
+  private evictSecretRecord(entry: Entry, record: SecretRecord): void {
+    const idx = entry.secrets.indexOf(record);
+    if (idx >= 0) entry.secrets.splice(idx, 1);
+    record.bytes.fill(0);
+  }
+
+  private pruneSecrets(entry: Entry, now = Date.now()): void {
+    const kept: SecretRecord[] = [];
+    for (const record of entry.secrets) {
+      if (record.expiresAt <= now) {
+        record.bytes.fill(0);
+      } else {
+        kept.push(record);
+      }
+    }
+    entry.secrets = kept;
+  }
+
+  private clearSecrets(entry: Entry): void {
+    for (const record of entry.secrets) record.bytes.fill(0);
+    entry.secrets.length = 0;
+  }
+
   private async masked(entry: Entry): Promise<ScreenSnapshot> {
     const snapshot = await entry.session.snapshot();
-    return { ...snapshot, lines: maskSecrets(snapshot.lines, entry.secrets) };
+    const now = Date.now();
+    this.pruneSecrets(entry, now);
+    if (entry.secrets.length === 0) return snapshot;
+    const decoded: string[] = [];
+    const anchors: SecretEchoAnchor[] = [];
+    entry.secrets.forEach((record, index) => {
+      decoded.push(textDecoder.decode(record.bytes));
+      if (!snapshot.formatted && record.vtAnchor) {
+        anchors.push({
+          row: record.vtAnchor.row,
+          col: record.vtAnchor.col,
+          secretIndex: index,
+        });
+      }
+    });
+    const lines = maskSecrets(snapshot.lines, decoded, anchors, (index) => {
+      // Refresh retention TTL while an echoed secret is still actively visible on screen.
+      const record = entry.secrets[index];
+      if (record) record.expiresAt = now + this.secretRetentionMs;
+    });
+    return {
+      ...snapshot,
+      lines,
+    };
   }
 
   private async view(entry: Entry): Promise<TerminalScreenView> {
@@ -922,7 +1237,7 @@ export class TerminalDeskBackend {
     if (this.sessions.get(key) !== entry) return;
     this.sessions.delete(key);
     entry.timer?.cancel();
-    entry.secrets.length = 0;
+    this.clearSecrets(entry);
     await closeQuietly(entry.session);
     this.options.onEvent?.({
       kind: "closed",
@@ -930,6 +1245,266 @@ export class TerminalDeskBackend {
       reason,
     });
   }
+}
+
+interface CheckedTarget {
+  row: number;
+  col: number;
+  field?: ScreenField;
+  at?: { row: number; col: number };
+  room?: number;
+}
+
+function validateTargetOnSnapshot(
+  snapshot: ScreenSnapshot,
+  target: TerminalTarget,
+  secret: boolean,
+): CheckedTarget {
+  const resolved = resolveTarget(snapshot, target);
+  if (!snapshot.formatted) {
+    if ("position" in target && target.position.row !== snapshot.cursor.row) {
+      throw new TerminalDeskError(
+        secret ? "TERMINAL_SECRET_FIELD_MISMATCH" : "TARGET_NOT_FOUND",
+        "On a VT screen, text is typed at the cursor; the position is not on the cursor's row",
+        { reason: "VT_CURSOR_ROW" },
+      );
+    }
+    if (secret && "text" in target) {
+      // On VT secret_fill, the prompt text MUST be on the active cursor row
+      // before the cursor so a stale prompt scrolled above a shell prompt
+      // cannot authorize typing the secret into the shell (H3).
+      const cursorRow = snapshot.cursor.row;
+      const cursorLine = snapshot.lines[cursorRow - 1] ?? "";
+      const beforeCursor = cursorLine.slice(
+        0,
+        Math.max(0, snapshot.cursor.col - 1),
+      );
+      const matchCol = beforeCursor.indexOf(target.text.equals);
+      const regionOk =
+        target.text.region === undefined || resolved.row === cursorRow;
+      if (matchCol < 0 || !regionOk) {
+        throw new TerminalDeskError(
+          "TERMINAL_SECRET_FIELD_MISMATCH",
+          "The robot did not type the password: the prompt is not on the cursor's row",
+          { reason: "VT_CURSOR_ROW" },
+        );
+      }
+      return { row: cursorRow, col: matchCol + 1 };
+    }
+    return { row: resolved.row, col: resolved.col };
+  }
+  const field = resolved.field;
+  if (!field || field.protected) {
+    throw new TerminalDeskError(
+      secret ? "TERMINAL_SECRET_FIELD_MISMATCH" : "TARGET_NOT_FOUND",
+      "The target is not an input field",
+      { reason: "NOT_AN_INPUT_FIELD" },
+    );
+  }
+  if (secret && !field.hidden) {
+    throw new TerminalDeskError(
+      "TERMINAL_SECRET_FIELD_MISMATCH",
+      "The robot did not type the password: the field would show it",
+      { reason: "FIELD_IS_DISPLAYED" },
+    );
+  }
+  // A field locator types from the field's start; a position or text types where it points.
+  const at =
+    "field" in target
+      ? { row: field.row, col: field.col }
+      : { row: resolved.row, col: resolved.col };
+  return {
+    row: resolved.row,
+    col: resolved.col,
+    field,
+    at,
+    room: roomInField(snapshot, field, at.row, at.col),
+  };
+}
+
+function validateTargetForSecret(
+  snapshot: ScreenSnapshot,
+  target: TerminalTarget,
+): CheckedTarget {
+  try {
+    return validateTargetOnSnapshot(snapshot, target, true);
+  } catch (err) {
+    if (err instanceof TerminalDeskError && err.code === "TARGET_NOT_FOUND") {
+      throw new TerminalDeskError(
+        "TERMINAL_SECRET_FIELD_MISMATCH",
+        "The robot did not type the password: the field was not found",
+        {
+          reason: "FIELD_NOT_FOUND",
+        },
+      );
+    }
+    throw err;
+  }
+}
+
+function fieldsEqual(a: ScreenField, b: ScreenField): boolean {
+  return (
+    a.row === b.row &&
+    a.col === b.col &&
+    a.length === b.length &&
+    a.protected === b.protected &&
+    a.hidden === b.hidden
+  );
+}
+
+function screenChangedError(message?: string): TerminalDeskError {
+  return new TerminalDeskError(
+    "TERMINAL_SECRET_FIELD_MISMATCH",
+    message ??
+      "The robot did not type the password: the screen changed before typing",
+    { reason: "SCREEN_CHANGED" },
+  );
+}
+
+function verifyLiveScreenMatches(
+  before: ScreenSnapshot,
+  live: ScreenSnapshot,
+  action: Extract<TerminalAction, { type: "terminal.secret_fill" }>,
+  precheck: CheckedTarget,
+  secretLength: number,
+): void {
+  if (before.revision !== undefined && live.revision !== before.revision) {
+    throw screenChangedError();
+  }
+  if (
+    live.formatted !== before.formatted ||
+    live.rows !== before.rows ||
+    live.cols !== before.cols ||
+    !screenHasText(live, action.expectedScreen)
+  ) {
+    throw screenChangedError();
+  }
+  let rechecked: CheckedTarget;
+  try {
+    rechecked = validateTargetForSecret(live, action.target);
+  } catch {
+    throw screenChangedError();
+  }
+  if (!live.formatted) {
+    if (
+      live.cursor.row !== before.cursor.row ||
+      live.cursor.col !== before.cursor.col ||
+      rechecked.row !== precheck.row ||
+      rechecked.col !== precheck.col
+    ) {
+      throw screenChangedError(
+        "The robot did not type the password: the cursor or prompt moved before typing",
+      );
+    }
+    return;
+  }
+  if (
+    !precheck.field ||
+    !rechecked.field ||
+    !precheck.at ||
+    !rechecked.at ||
+    !fieldsEqual(precheck.field, rechecked.field) ||
+    rechecked.at.row !== precheck.at.row ||
+    rechecked.at.col !== precheck.at.col
+  ) {
+    throw screenChangedError(
+      "The robot did not type the password: the target field changed before typing",
+    );
+  }
+  if (rechecked.room !== undefined && secretLength > rechecked.room) {
+    throw new TerminalDeskError(
+      "TERMINAL_SECRET_FIELD_MISMATCH",
+      "The robot did not type the password: it is longer than the field",
+      { reason: "SECRET_LONGER_THAN_FIELD" },
+    );
+  }
+}
+
+function verifyPreWriteSnapshot(
+  before: ScreenSnapshot,
+  live: ScreenSnapshot,
+  action: Extract<TerminalAction, { type: "terminal.secret_fill" }>,
+  precheck: CheckedTarget,
+  secretLength: number,
+): void {
+  if (before.revision !== undefined && live.revision !== before.revision) {
+    throw screenChangedError();
+  }
+  if (
+    live.formatted !== before.formatted ||
+    live.rows !== before.rows ||
+    live.cols !== before.cols ||
+    !screenHasText(live, action.expectedScreen)
+  ) {
+    throw screenChangedError();
+  }
+  if (!live.formatted) {
+    if (
+      live.cursor.row !== before.cursor.row ||
+      live.cursor.col !== before.cursor.col
+    ) {
+      throw screenChangedError(
+        "The robot did not type the password: the cursor moved before typing",
+      );
+    }
+    return;
+  }
+  if (!precheck.at || !precheck.field) throw screenChangedError();
+  if (
+    live.cursor.row !== precheck.at.row ||
+    live.cursor.col !== precheck.at.col
+  ) {
+    throw screenChangedError(
+      "The robot did not type the password: the cursor moved before typing",
+    );
+  }
+  const field = fieldAt(live, precheck.at.row, precheck.at.col);
+  if (
+    !field ||
+    field.protected ||
+    !field.hidden ||
+    !fieldsEqual(precheck.field, field)
+  ) {
+    throw screenChangedError(
+      "The robot did not type the password: the target field changed before typing",
+    );
+  }
+  if (
+    secretLength > roomInField(live, field, precheck.at.row, precheck.at.col)
+  ) {
+    throw new TerminalDeskError(
+      "TERMINAL_SECRET_FIELD_MISMATCH",
+      "The robot did not type the password: it is longer than the field",
+      { reason: "SECRET_LONGER_THAN_FIELD" },
+    );
+  }
+}
+
+function raceAttempt<T>(
+  promise: Promise<T>,
+  attempt: ConnectAttempt,
+): Promise<T> {
+  if (attempt.ended) return Promise.reject(connectEnded(attempt));
+  const signal = attempt.controller.signal;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      fn();
+    };
+    const onAbort = () => finish(() => reject(connectEnded(attempt)));
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => finish(() => resolve(value)),
+      (err: unknown) => finish(() => reject(err)),
+    );
+  });
 }
 
 async function closeQuietly(session: TerminalSession): Promise<void> {
@@ -951,8 +1526,15 @@ function endAttempt(
 }
 
 /** The refusal of a connect that was ended while it was opening. */
-function connectEnded(reason: TerminalCloseReason): TerminalDeskError {
-  switch (reason) {
+function connectEnded(attempt: ConnectAttempt): TerminalDeskError {
+  if (attempt.timedOut) {
+    return new TerminalDeskError(
+      "TERMINAL_CONNECT_FAILED",
+      "The host did not answer in time",
+      { reason: "timeout" },
+    );
+  }
+  switch (attempt.ended) {
     case "kill_switch":
       return killSwitchRefusal();
     case "shutdown":

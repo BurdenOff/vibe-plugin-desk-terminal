@@ -14,8 +14,16 @@ import type {
   VibePlugin,
 } from "@vibecontrols/plugin-sdk/contract";
 
+import type { DnsLookup } from "../hosts.js";
 import type { ScreenField, ScreenSnapshot } from "../screen.js";
 import { ChangeSignal, type TerminalSession } from "../session.js";
+
+/** Public IPv4 address used by mock DNS lookups in unit tests (example.com). */
+export const TEST_PUBLIC_IP = "93.184.216.34";
+
+/** Deterministic DNS lookup for unit tests that resolves any hostname to `TEST_PUBLIC_IP`. */
+export const testLookup: DnsLookup = () =>
+  Promise.resolve([{ address: TEST_PUBLIC_IP, family: 4 }]);
 
 export function tempDir(prefix = "desk-terminal-"): string {
   return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -105,6 +113,8 @@ export class FakeSession implements TerminalSession {
   readonly changes = new ChangeSignal();
   closedFlag = false;
   echo = false;
+  revision = 0;
+  secretWrite?: TerminalSession["secretWrite"];
   private index = 0;
   private current: ScreenSnapshot;
 
@@ -128,12 +138,23 @@ export class FakeSession implements TerminalSession {
       this.index++;
       this.current = structuredClone(next);
     }
+    this.revision++;
+    this.changes.notify();
+  }
+
+  /** Mutate the current screen directly in tests (e.g., TOCTOU simulation). */
+  mutate(fn: (current: ScreenSnapshot) => void, bumpRevision = true): void {
+    fn(this.current);
+    if (bumpRevision) this.revision++;
     this.changes.notify();
   }
 
   snapshot(): Promise<ScreenSnapshot> {
     this.calls.push("snapshot");
-    return Promise.resolve(structuredClone(this.current));
+    return Promise.resolve({
+      ...structuredClone(this.current),
+      revision: this.revision,
+    });
   }
 
   waitForUpdate(ms: number, signal?: AbortSignal): Promise<void> {

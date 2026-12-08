@@ -14,7 +14,7 @@ import {
 } from "../backend.js";
 import type { ScreenSnapshot } from "../screen.js";
 import type { TerminalSession } from "../session.js";
-import { FakeSession, screen, tick } from "./helpers.js";
+import { FakeSession, screen, testLookup, tick } from "./helpers.js";
 
 const REF = "tc_ABCDEFGHIJKLMNOP";
 const SECRET_REF = "sr_ABCDEFGHIJKLMNOP";
@@ -98,6 +98,8 @@ function harness(
   };
   const backend = new TerminalDeskBackend({
     openers,
+    lookup: testLookup,
+    allowPrivateAddresses: true,
     onEvent: (event) => events.push(event),
     setTimer: (fire, ms) => {
       const timer = { ms, fire, cancelled: false };
@@ -410,6 +412,7 @@ describe("connect", () => {
 
   test("an opener that throws becomes a result, never an exception", async () => {
     const backend = new TerminalDeskBackend({
+      lookup: testLookup,
       openers: {
         tn5250: () => Promise.reject(new Error("socket\nexploded")),
         ssh: () => Promise.reject(new Error("no")),

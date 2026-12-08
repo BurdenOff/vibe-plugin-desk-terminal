@@ -27,6 +27,12 @@ export interface OpenTelnetVtOptions {
   rows: number;
   timeoutMs: number;
   signal?: AbortSignal;
+  /** Pre-resolved numeric IP address pinned by the caller. */
+  resolvedAddress?: string;
+  /** Allow loopback/private/link-local addresses when explicitly approved by policy. */
+  allowPrivateAddresses?: boolean;
+  /** Injectable DNS lookup for direct callers that do not pass `resolvedAddress`. */
+  lookup?: OpenStreamOptions["lookup"];
   /** Replaces the TCP connect. Tests only. */
   connectTcp?: OpenStreamOptions["connectTcp"];
 }
@@ -38,6 +44,11 @@ export async function openTelnetVt(
     settings: options.settings,
     timeoutMs: options.timeoutMs,
     ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.resolvedAddress !== undefined
+      ? { resolvedAddress: options.resolvedAddress }
+      : {}),
+    ...(options.allowPrivateAddresses ? { allowPrivateAddresses: true } : {}),
+    ...(options.lookup ? { lookup: options.lookup } : {}),
     ...(options.connectTcp ? { connectTcp: options.connectTcp } : {}),
   });
   return telnetChannel(socket, options);
@@ -65,17 +76,24 @@ function telnetChannel(
   socket.on("error", () => socket.destroy());
   socket.on("data", (chunk: Buffer) => {
     const reply = parser.push(chunk);
-    if (reply.length > 0) socket.write(reply);
+    if (reply.length > 0 && !socket.destroyed) socket.write(reply);
   });
   return {
     write: (data) => {
-      socket.write(telnetEncode(new TextEncoder().encode(data), false));
+      if (!socket.destroyed)
+        socket.write(telnetEncode(new TextEncoder().encode(data), false));
     },
     onData: (listener) => {
       listeners.push(listener);
     },
     onClose: (listener) => {
       socket.on("close", listener);
+    },
+    pause: () => {
+      socket.pause?.();
+    },
+    resume: () => {
+      socket.resume?.();
     },
     close: () => {
       socket.destroy();
