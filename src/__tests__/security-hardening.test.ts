@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { writeFileSync } from "node:fs";
+import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
@@ -19,6 +19,7 @@ import {
   canonicalizeIp,
   hostAllowed,
   isRestrictedIp,
+  isTlsServerName,
   ownerHostCheck,
   parseAllowedHosts,
   parseHostEntry,
@@ -27,6 +28,7 @@ import {
 } from "../hosts.js";
 import {
   MAX_S3270_ROWS,
+  quoteS3270,
   S3270Session,
   screenFromCells,
   parseReadBuffer,
@@ -114,6 +116,7 @@ describe("H2: host approval bound to resolved destination IP", () => {
       "100.127.255.254",
       "127.0.0.1",
       "127.255.255.254",
+      "168.63.129.16",
       "169.254.169.254",
       "169.254.0.1",
       "172.16.0.1",
@@ -813,7 +816,7 @@ describe("H3: secretFill TOCTOU protection across live screen changes", () => {
       },
       "Secret1",
     );
-    expect(commands).toContain('String("Secret1")');
+    expect(commands).toContain(`String(${quoteS3270("Secret1")})`);
     commands.length = 0;
 
     // Now simulate the host flipping the field to displayed on the live ReadBuffer.
@@ -1568,6 +1571,486 @@ describe("M3 & L2: VT backpressure cap and diagnostic control sanitization", () 
     expect(
       describeFailure(new Error("bad\u001b[31m\u0007\u202e\nmsg\t!")),
     ).toBe("bad [31m msg !");
+  });
+});
+
+describe("Review blockers & Codex re-audit regression tests", () => {
+  test("Blocker 1 (M7): s3270 spawn error (ENOENT) rejects without deadlock, cleans up home dir, and frees maxSessions slot", async () => {
+    const workDir = tempDir();
+    const binary = join(workDir, "s3270");
+    writeFileSync(binary, "pinned");
+    const sha = createHash("sha256").update("pinned").digest("hex");
+
+    const backend = new TerminalDeskBackend({
+      lookup: testLookup,
+      maxSessions: 1,
+      openers: {
+        tn3270: (settings, timeoutMs, signal, destination) =>
+          S3270Session.open(
+            {
+              binaryPath: binary,
+              binarySha256: sha,
+              settings,
+              workDir,
+              ...(destination
+                ? {
+                    resolvedAddress: destination.address,
+                    allowPrivateAddresses: destination.allowPrivate,
+                  }
+                : {}),
+              spawnProcess: () => {
+                const child = new EventEmitter() as EventEmitter & {
+                  stdin: PassThrough;
+                  stdout: PassThrough;
+                  stderr: PassThrough;
+                  exitCode: number | null;
+                  signalCode: string | null;
+                  kill: () => boolean;
+                };
+                child.stdin = new PassThrough();
+                child.stdout = new PassThrough();
+                child.stderr = new PassThrough();
+                child.exitCode = null;
+                child.signalCode = null;
+                // Simulate a child that never emits exit (only ENOENT error).
+                child.kill = () => false;
+                setTimeout(
+                  () =>
+                    child.emit(
+                      "error",
+                      Object.assign(new Error("spawn s3270 ENOENT"), {
+                        code: "ENOENT",
+                      }),
+                    ),
+                  5,
+                );
+                return child as unknown as ChildProcessWithoutNullStreams;
+              },
+            },
+            timeoutMs,
+            signal,
+          ),
+        tn5250: () => Promise.resolve(new FakeSession("tn5250", [signOn()])),
+        ssh: () => Promise.reject(new Error("unused")),
+        telnet: () => Promise.reject(new Error("unused")),
+      },
+    });
+
+    const started = Date.now();
+    const failed = await backend.act({
+      sessionKey: "s1",
+      action: {
+        type: "terminal.connect",
+        connectionRef: REF,
+        timeoutMs: 2_000,
+      },
+      context: ctxFor(TN3270),
+    });
+    expect(failed.ok).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1_500);
+    // Home temp dir must be cleaned up (only the binary file remains in workDir).
+    expect(readdirSync(workDir)).toEqual(["s3270"]);
+    expect(backend.openingSessions).toBe(0);
+    expect(backend.openSessions).toBe(0);
+
+    // maxSessions=1 slot must now be free for a new session.
+    const next = await backend.act({
+      sessionKey: "s2",
+      action: { type: "terminal.connect", connectionRef: REF },
+      context: ctxFor({
+        protocol: "tn5250",
+        host: "ibmi.example.com",
+        port: 992,
+      }),
+    });
+    expect(next.ok).toBe(true);
+    await backend.stop();
+
+    // Synchronous throw in spawnProcess also cleans up temp home dir.
+    await expect(
+      S3270Session.open(
+        {
+          binaryPath: binary,
+          binarySha256: sha,
+          settings: TN3270,
+          workDir,
+          lookup: testLookup,
+          spawnProcess: () => {
+            throw new Error("boom");
+          },
+        },
+        1_000,
+      ),
+    ).rejects.toThrow("boom");
+    expect(readdirSync(workDir)).toEqual(["s3270"]);
+  });
+
+  test("Blocker 2 (H2): policy layers intersect for restricted IPs (neither layer can widen the other)", async () => {
+    const partner: RobotCredentialTerminal = {
+      protocol: "tn3270",
+      host: "rebind.partner.example",
+      port: 992,
+    };
+    const rebindLookup = () =>
+      Promise.resolve([{ address: "127.0.0.1", family: 4 }]);
+
+    // Case 1: owner allows *.partner.example (no private IP), context tries to allow 127.0.0.1.
+    const backend1 = new TerminalDeskBackend({
+      lookup: rebindLookup,
+      hostCheck: ownerHostCheck("*.partner.example"),
+      openers: {
+        tn3270: () => Promise.resolve(new FakeSession("tn3270", [signOn()])),
+        tn5250: () => Promise.reject(new Error("unused")),
+        ssh: () => Promise.reject(new Error("unused")),
+        telnet: () => Promise.reject(new Error("unused")),
+      },
+    });
+    const r1 = await backend1.act({
+      sessionKey: "p1",
+      action: { type: "terminal.connect", connectionRef: REF },
+      context: ctxFor(partner, {
+        checkHost: ownerHostCheck("127.0.0.1, *.partner.example"),
+      }),
+    });
+    expect(!r1.ok && r1.error.code).toBe("URL_BLOCKED");
+    expect(!r1.ok && r1.error.detail?.reason).toBe("RESTRICTED_IP");
+
+    // Case 2: vice versa — owner allows 127.0.0.1, context only allows *.partner.example.
+    const backend2 = new TerminalDeskBackend({
+      lookup: rebindLookup,
+      hostCheck: ownerHostCheck("127.0.0.1, *.partner.example"),
+      openers: {
+        tn3270: () => Promise.resolve(new FakeSession("tn3270", [signOn()])),
+        tn5250: () => Promise.reject(new Error("unused")),
+        ssh: () => Promise.reject(new Error("unused")),
+        telnet: () => Promise.reject(new Error("unused")),
+      },
+    });
+    const r2 = await backend2.act({
+      sessionKey: "p2",
+      action: { type: "terminal.connect", connectionRef: REF },
+      context: ctxFor(partner, {
+        checkHost: ownerHostCheck("*.partner.example"),
+      }),
+    });
+    expect(!r2.ok && r2.error.code).toBe("URL_BLOCKED");
+    expect(!r2.ok && r2.error.detail?.reason).toBe("RESTRICTED_IP");
+
+    // Case 3: BOTH layers explicitly allow 127.0.0.1 -> permitted.
+    const backend3 = new TerminalDeskBackend({
+      lookup: rebindLookup,
+      hostCheck: ownerHostCheck("127.0.0.1"),
+      openers: {
+        tn3270: () => Promise.resolve(new FakeSession("tn3270", [signOn()])),
+        tn5250: () => Promise.reject(new Error("unused")),
+        ssh: () => Promise.reject(new Error("unused")),
+        telnet: () => Promise.reject(new Error("unused")),
+      },
+    });
+    const r3 = await backend3.act({
+      sessionKey: "p3",
+      action: { type: "terminal.connect", connectionRef: REF },
+      context: ctxFor(partner, {
+        checkHost: ownerHostCheck("127.0.0.0/8"),
+      }),
+    });
+    expect(r3.ok).toBe(true);
+    await backend3.stop();
+
+    // Nit: trailing dot on "any." is refused by isTlsServerName.
+    expect(isTlsServerName("any.")).toBe(false);
+    expect(isTlsServerName("ANY.")).toBe(false);
+
+    // Codex M1: Azure WireServer 168.63.129.16 is blocked by default.
+    const backend4 = new TerminalDeskBackend({
+      lookup: () => Promise.resolve([{ address: "168.63.129.16", family: 4 }]),
+      openers: {
+        tn3270: () => Promise.resolve(new FakeSession("tn3270", [signOn()])),
+        tn5250: () => Promise.reject(new Error("unused")),
+        ssh: () => Promise.reject(new Error("unused")),
+        telnet: () => Promise.reject(new Error("unused")),
+      },
+    });
+    const r4 = await backend4.act({
+      sessionKey: "azure-ws",
+      action: { type: "terminal.connect", connectionRef: REF },
+      context: ctxFor(TN3270),
+    });
+    expect(!r4.ok && r4.error.code).toBe("URL_BLOCKED");
+    expect(!r4.ok && r4.error.detail?.reason).toBe("RESTRICTED_IP");
+  });
+
+  test("Blocker 3 (M1): secret stays masked if secretWrite fails mid-write, and placeCursor/secretFill cannot oracle echoed VT secrets", async () => {
+    const vt = new FakeSession("ssh", [
+      screen(["login: robot", "Password: "], [], {
+        cursor: { row: 2, col: 11 },
+      }),
+    ]);
+    // Simulate a secretWrite that partially writes/echoes then fails with a transport error.
+    vt.secretWrite = async (_guard, text: string) => {
+      vt.mutate((s) => {
+        s.lines[1] = `Password: ${text}`.padEnd(s.cols, " ");
+      }, false);
+      throw new Error("transport broke after partial echo");
+    };
+
+    const sshSettings: RobotCredentialTerminal = {
+      protocol: "ssh",
+      host: "127.0.0.1",
+      port: 22,
+      hostKeyFingerprint: FINGERPRINT,
+    };
+    const sshCtx: TerminalActContext = {
+      resolveConnection: () =>
+        Promise.resolve({
+          settings: sshSettings,
+          username: "robot",
+          credentialSecretRef: SECRET_REF,
+        }),
+      resolveSecret: () => Promise.resolve(CANARY),
+    };
+    const backend = new TerminalDeskBackend({
+      lookup: testLookup,
+      allowPrivateAddresses: true,
+      secretRetentionMs: 60,
+      openers: {
+        tn5250: () => Promise.reject(new Error("unused")),
+        ssh: () => Promise.resolve(vt),
+        telnet: () => Promise.reject(new Error("unused")),
+      },
+    });
+    await backend.act({
+      sessionKey: "m1-b3",
+      action: { type: "terminal.connect", connectionRef: REF },
+      context: sshCtx,
+    });
+
+    const failedFill = await backend.act({
+      sessionKey: "m1-b3",
+      action: {
+        type: "terminal.secret_fill",
+        target: { by: "terminal", text: { equals: "Password:" } },
+        secretRef: SECRET_REF,
+        expectedScreen: { equals: "Password:" },
+      },
+      context: sshCtx,
+    });
+    expect(failedFill.ok).toBe(false);
+
+    // 1. Secret was NOT evicted on post-write transport failure, so read MUST mask it.
+    const read = await backend.act({
+      sessionKey: "m1-b3",
+      action: { type: "terminal.read" },
+      context: sshCtx,
+    });
+    expect(read.ok).toBe(true);
+    expect(JSON.stringify(read)).not.toContain(CANARY);
+    expect(read.ok && read.screen?.text).toContain("*".repeat(CANARY.length));
+
+    // 2. placeCursor (terminal.type) MUST NOT act as an unmasked-screen boolean oracle for the echoed secret.
+    const oracleType = await backend.act({
+      sessionKey: "m1-b3",
+      action: {
+        type: "terminal.type",
+        target: { by: "terminal", text: { equals: CANARY } },
+        text: "x",
+      },
+      context: sshCtx,
+    });
+    expect(!oracleType.ok && oracleType.error.code).toBe("TARGET_NOT_FOUND");
+
+    // 3. secretFill expectedScreen MUST NOT act as an unmasked-screen boolean oracle either.
+    const oracleSecret = await backend.act({
+      sessionKey: "m1-b3",
+      action: {
+        type: "terminal.secret_fill",
+        target: { by: "terminal", text: { equals: "Password:" } },
+        secretRef: SECRET_REF,
+        expectedScreen: { equals: CANARY },
+      },
+      context: sshCtx,
+    });
+    expect(!oracleSecret.ok && oracleSecret.error.code).toBe(
+      "TERMINAL_SECRET_FIELD_MISMATCH",
+    );
+    expect(!oracleSecret.ok && oracleSecret.error.detail?.reason).toBe(
+      "EXPECTED_SCREEN_ABSENT",
+    );
+
+    // 4. Active TTL refresh: reading periodically while echo remains on screen keeps it masked past initial 60ms TTL.
+    await tick(35);
+    const stillMasked1 = await backend.act({
+      sessionKey: "m1-b3",
+      action: { type: "terminal.read" },
+      context: sshCtx,
+    });
+    expect(JSON.stringify(stillMasked1)).not.toContain(CANARY);
+    await tick(35);
+    const stillMasked2 = await backend.act({
+      sessionKey: "m1-b3",
+      action: { type: "terminal.read" },
+      context: sshCtx,
+    });
+    expect(JSON.stringify(stillMasked2)).not.toContain(CANARY);
+    await backend.stop();
+  });
+
+  test("Codex H3: VT secretFill refuses a stale Password: prompt scrolled above the active shell cursor row", async () => {
+    const vt = new FakeSession("ssh", [
+      screen(["Password: ", "", "", "", "$ "], [], {
+        cursor: { row: 5, col: 3 },
+      }),
+    ]);
+    const sshSettings: RobotCredentialTerminal = {
+      protocol: "ssh",
+      host: "127.0.0.1",
+      port: 22,
+      hostKeyFingerprint: FINGERPRINT,
+    };
+    const sshCtx: TerminalActContext = {
+      resolveConnection: () =>
+        Promise.resolve({
+          settings: sshSettings,
+          username: "robot",
+          credentialSecretRef: SECRET_REF,
+        }),
+      resolveSecret: () => Promise.resolve(CANARY),
+    };
+    const backend = new TerminalDeskBackend({
+      lookup: testLookup,
+      allowPrivateAddresses: true,
+      openers: {
+        tn5250: () => Promise.reject(new Error("unused")),
+        ssh: () => Promise.resolve(vt),
+        telnet: () => Promise.reject(new Error("unused")),
+      },
+    });
+    await backend.act({
+      sessionKey: "vt-stale",
+      action: { type: "terminal.connect", connectionRef: REF },
+      context: sshCtx,
+    });
+
+    const res = await backend.act({
+      sessionKey: "vt-stale",
+      action: {
+        type: "terminal.secret_fill",
+        target: { by: "terminal", text: { equals: "Password:" } },
+        secretRef: SECRET_REF,
+        expectedScreen: { equals: "Password:" },
+      },
+      context: sshCtx,
+    });
+    expect(!res.ok && res.error.code).toBe("TERMINAL_SECRET_FIELD_MISMATCH");
+    expect(!res.ok && res.error.detail?.reason).toBe("VT_CURSOR_ROW");
+    expect(vt.calls.some((c) => c.startsWith("type"))).toBe(false);
+
+    // Direct VtSession.secretWrite also enforces cursor-row binding.
+    const written: string[] = [];
+    let onData: (text: string) => void = () => {};
+    const vtDirect = new VtSession({
+      protocol: "ssh",
+      channel: {
+        write: (d) => void written.push(d),
+        onData: (fn) => {
+          onData = fn;
+        },
+        onClose: () => {},
+        close: () => {},
+      },
+    });
+    onData("Password: \r\n$ ");
+    await vtDirect.waitForUpdate(200);
+    const snap = await vtDirect.snapshot();
+    await expect(
+      vtDirect.secretWrite(
+        {
+          expectedScreen: { equals: "Password:" },
+          target: { by: "terminal", text: { equals: "Password:" } },
+          expectedRevision: snap.revision,
+          cursor: snap.cursor,
+          formatted: false,
+        },
+        CANARY,
+      ),
+    ).rejects.toMatchObject({
+      code: "TERMINAL_SECRET_FIELD_MISMATCH",
+      detail: { reason: "VT_CURSOR_ROW" },
+    });
+    expect(written).toEqual([]);
+    await vtDirect.close();
+  });
+
+  test("Codex M6: closing the SSH shell channel ends the underlying SSH client transport", async () => {
+    let clientEnded = 0;
+    const shell = new EventEmitter() as EventEmitter & {
+      stderr: EventEmitter;
+      write: () => boolean;
+      pause: () => void;
+      resume: () => void;
+      close: () => void;
+    };
+    shell.stderr = new EventEmitter();
+    shell.write = () => true;
+    shell.pause = () => {};
+    shell.resume = () => {};
+    shell.close = () => {};
+
+    const fakeClient = new EventEmitter() as EventEmitter & {
+      connect: () => void;
+      shell: (
+        _opts: unknown,
+        cb: (err: Error | undefined, ch: unknown) => void,
+      ) => void;
+      end: () => void;
+      destroy: () => void;
+    };
+    fakeClient.connect = () => {
+      setTimeout(() => fakeClient.emit("ready"), 0);
+    };
+    fakeClient.shell = (_opts, cb) => cb(undefined, shell);
+    fakeClient.end = () => {
+      clientEnded++;
+    };
+    fakeClient.destroy = () => {};
+
+    const channel = await openSsh({
+      host: "ssh.example.com",
+      port: 22,
+      hostKeyFingerprint: FINGERPRINT,
+      credential: { username: "robot", password: "pw" },
+      term: "xterm",
+      cols: 80,
+      rows: 24,
+      timeoutMs: 2_000,
+      lookup: testLookup,
+      createClient: () => fakeClient as unknown as Client,
+    });
+    const vt = new VtSession({ protocol: "ssh", channel });
+    // Remote server closes ONLY the shell channel, leaving TCP/SSH open.
+    shell.emit("close");
+    expect(vt.closed).toBe(true);
+    expect(clientEnded).toBe(1);
+    await vt.close();
+    expect(clientEnded).toBe(1);
+    fakeClient.emit("close");
+  });
+
+  test("Codex M7: TN5250 Clear Unit clears errorBytes as well as errorLine", () => {
+    const cp037 = codePageOf("cp037")!;
+    const ebcdic = (t: string) => [...t].map((c) => cp037.toByte(c)!);
+    const display = new Display5250(24, 80);
+    // Write Error Code puts "Sign On" onto the last row via errorBytes.
+    display.applyRecord(
+      Uint8Array.from([0x04, 0x21, 0x11, 24, 1, ...ebcdic("Sign On")]),
+    );
+    expect(display.lines(cp037)[23]?.startsWith("Sign On")).toBe(true);
+    expect(display.errorBytes).not.toBeNull();
+    // Clear Unit must wipe both errorLine and errorBytes so stale marker disappears.
+    display.applyRecord(Uint8Array.from([0x04, 0x40]));
+    expect(display.errorLine).toBeNull();
+    expect(display.errorBytes).toBeNull();
+    expect(display.lines(cp037)[23]?.trim()).toBe("");
   });
 });
 

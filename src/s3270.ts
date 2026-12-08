@@ -96,9 +96,27 @@ function isAidKey(key: TerminalKey): boolean {
   );
 }
 
-/** The `s3270` quoted-string form of a text: backslashes and quotes escaped. */
+/**
+ * Encode text as a `s3270` `String(...)` argument using only `\uXXXX` escapes
+ * (4 hex digits per BMP code point). Because the payload inside the outer
+ * quotes contains only `\u` and `[0-9a-f]`, no character — including `"`, `\`,
+ * `(`, `)`, `;`, or spaces — can ever terminate the quoted argument or reach
+ * `s3270`'s action parser (`task.c`) or `String()` escape sequences (TM4, H1).
+ */
 export function quoteS3270(text: string): string {
-  return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  let out = '"';
+  for (const char of text) {
+    const code = char.codePointAt(0);
+    if (code === undefined || code > 0xffff) {
+      throw new TerminalDeskError(
+        "UNSUPPORTED_ON_DESK",
+        "The text has a character that s3270 cannot type",
+        { reason: "UNSUPPORTED_CHARACTER" },
+      );
+    }
+    out += `\\u${code.toString(16).padStart(4, "0")}`;
+  }
+  return `${out}"`;
 }
 
 /** `-model` for a terminal model name: IBM-3278-2 to -5 and IBM-3279-2 to -5, `-E` allowed. */
@@ -372,6 +390,7 @@ export class S3270Session implements TerminalSession {
   private pending: PendingCommand[] = [];
   private queue: Promise<unknown> = Promise.resolve();
   private ended = false;
+  private childTerminated = false;
   private fatalError: TerminalDeskError | null = null;
   private closePromise: Promise<void> | null = null;
   private cursor = { row: 1, col: 1 };
@@ -513,48 +532,58 @@ export class S3270Session implements TerminalSession {
     }
 
     const home = mkdtempSync(join(options.workDir, "home-"));
-    // An empty hosts file: a host name never becomes an alias from the system ibm_hosts file.
-    const hostsFile = join(home, "ibm_hosts");
-    writeFileSync(hostsFile, "", { mode: 0o600 });
-    const args = [
-      "-utf8",
-      "-model",
-      model,
-      "-codepage",
-      codePage,
-      "-hostsfile",
-      hostsFile,
-    ];
-    args.push(
-      "-connecttimeout",
-      String(Math.max(1, Math.ceil(remainingMs / 1000))),
-    );
-    if (!isPlaintext(options.settings)) {
-      args.push("-verifycert");
-      if (options.tlsMinProtocol !== false)
-        args.push("-tlsminprotocol", "TLS1_2");
-      if (options.settings.tls?.caCertificatePem) {
-        const caFile = join(home, "ca.pem");
-        writeFileSync(caFile, options.settings.tls.caCertificatePem, {
-          mode: 0o600,
-        });
-        args.push("-cafile", caFile);
+    let session: S3270Session;
+    try {
+      // An empty hosts file: a host name never becomes an alias from the system ibm_hosts file.
+      const hostsFile = join(home, "ibm_hosts");
+      writeFileSync(hostsFile, "", { mode: 0o600 });
+      const args = [
+        "-utf8",
+        "-model",
+        model,
+        "-codepage",
+        codePage,
+        "-hostsfile",
+        hostsFile,
+      ];
+      args.push(
+        "-connecttimeout",
+        String(Math.max(1, Math.ceil(remainingMs / 1000))),
+      );
+      if (!isPlaintext(options.settings)) {
+        args.push("-verifycert");
+        if (options.tlsMinProtocol !== false)
+          args.push("-tlsminprotocol", "TLS1_2");
+        if (options.settings.tls?.caCertificatePem) {
+          const caFile = join(home, "ca.pem");
+          writeFileSync(caFile, options.settings.tls.caCertificatePem, {
+            mode: 0o600,
+          });
+          args.push("-cafile", caFile);
+        }
+        if (acceptHost !== undefined)
+          args.push("-accepthostname", s3270AcceptHostname(acceptHost));
       }
-      if (acceptHost !== undefined)
-        args.push("-accepthostname", s3270AcceptHostname(acceptHost));
+      args.push("--");
+      const env = { HOME: home, LANG: "C.UTF-8", LC_ALL: "C.UTF-8" };
+      const child = (options.spawnProcess ?? defaultSpawn)(
+        options.binaryPath,
+        args,
+        env,
+      );
+      session = new S3270Session(
+        { ...options, workDir: home },
+        dialAddress,
+        child,
+      );
+    } catch (err) {
+      try {
+        rmSync(home, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of temp home dir if setup or spawn fails.
+      }
+      throw err;
     }
-    args.push("--");
-    const env = { HOME: home, LANG: "C.UTF-8", LC_ALL: "C.UTF-8" };
-    const child = (options.spawnProcess ?? defaultSpawn)(
-      options.binaryPath,
-      args,
-      env,
-    );
-    const session = new S3270Session(
-      { ...options, workDir: home },
-      dialAddress,
-      child,
-    );
     try {
       await session.connect(deadline, signal);
     } catch (err) {
@@ -801,19 +830,47 @@ export class S3270Session implements TerminalSession {
       // The process may already be gone.
     }
     const exited = new Promise<void>((resolve) => {
-      if (this.process.exitCode !== null || this.process.signalCode !== null)
+      if (
+        this.childTerminated ||
+        this.process.exitCode !== null ||
+        this.process.signalCode !== null
+      ) {
         resolve();
-      else this.process.once("exit", () => resolve());
-    });
-    const timer = setTimeout(() => {
-      try {
-        this.process.kill("SIGKILL");
-      } catch {
-        // Already exited.
+        return;
       }
-    }, 2_000);
+      let settled = false;
+      let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        if (postKillTimer) clearTimeout(postKillTimer);
+        this.process.removeListener("exit", done);
+        this.process.removeListener("error", done);
+        resolve();
+      };
+      const killTimer = setTimeout(() => {
+        let killed = false;
+        try {
+          killed = this.process.kill("SIGKILL");
+        } catch {
+          // Process already gone.
+        }
+        if (!killed) {
+          done();
+          return;
+        }
+        // Bounded fallback if an unresponsive child never emits exit after SIGKILL.
+        postKillTimer = setTimeout(done, 1_000);
+        if (typeof postKillTimer === "object" && "unref" in postKillTimer)
+          postKillTimer.unref();
+      }, 2_000);
+      if (typeof killTimer === "object" && "unref" in killTimer)
+        killTimer.unref();
+      this.process.once("exit", done);
+      this.process.once("error", done);
+    });
     await exited;
-    clearTimeout(timer);
     this.failPending();
     try {
       rmSync(this.workDir, { recursive: true, force: true });
@@ -1013,6 +1070,7 @@ export class S3270Session implements TerminalSession {
   }
 
   private onExit(): void {
+    this.childTerminated = true;
     this.ended = true;
     this.connected = false;
     this.buffer = "";

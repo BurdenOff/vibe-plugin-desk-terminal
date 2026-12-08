@@ -221,6 +221,45 @@ export async function openSsh(options: OpenSshOptions): Promise<VtChannel> {
 function sshChannel(client: Client, channel: ClientChannel): VtChannel {
   const decoder = new TextDecoder("utf-8");
   const errDecoder = new TextDecoder("utf-8");
+  let disposed = false;
+  const closeListeners: Array<() => void> = [];
+
+  const disposeTransport = () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      channel.close();
+    } catch {
+      // Channel already closed.
+    }
+    try {
+      client.end();
+    } catch {
+      // Client already ended.
+    }
+    const timer = setTimeout(() => {
+      try {
+        client.destroy();
+      } catch {
+        // Client already destroyed.
+      }
+    }, 2_000);
+    if (typeof timer === "object" && "unref" in timer) timer.unref();
+    client.once("close", () => clearTimeout(timer));
+  };
+
+  let notified = false;
+  const onEnded = () => {
+    disposeTransport();
+    if (notified) return;
+    notified = true;
+    const listeners = closeListeners.splice(0);
+    for (const listener of listeners) listener();
+  };
+
+  channel.on("close", onEnded);
+  client.on("close", onEnded);
+
   return {
     write: (data) => {
       channel.write(data);
@@ -235,8 +274,8 @@ function sshChannel(client: Client, channel: ClientChannel): VtChannel {
       );
     },
     onClose: (listener) => {
-      channel.on("close", listener);
-      client.on("close", listener);
+      if (notified) listener();
+      else closeListeners.push(listener);
     },
     pause: () => {
       channel.pause();
@@ -247,8 +286,7 @@ function sshChannel(client: Client, channel: ClientChannel): VtChannel {
       channel.stderr.resume();
     },
     close: () => {
-      channel.close();
-      client.end();
+      disposeTransport();
     },
   };
 }

@@ -114,6 +114,7 @@ export class FakeSession implements TerminalSession {
   closedFlag = false;
   echo = false;
   revision = 0;
+  secretWrite?: TerminalSession["secretWrite"];
   private index = 0;
   private current: ScreenSnapshot;
 

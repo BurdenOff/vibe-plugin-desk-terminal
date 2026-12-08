@@ -257,6 +257,7 @@ const RESTRICTED_V4: readonly Ipv4Range[] = [
   v4Range("10.0.0.0/8"), // RFC1918 private
   v4Range("100.64.0.0/10"), // RFC6598 carrier-grade NAT
   v4Range("127.0.0.0/8"), // Loopback
+  v4Range("168.63.129.16/32"), // Azure WireServer host-local platform endpoint
   v4Range("169.254.0.0/16"), // Link-local & cloud metadata (169.254.169.254)
   v4Range("172.16.0.0/12"), // RFC1918 private
   v4Range("192.0.0.0/24"), // IETF protocol assignments
@@ -485,8 +486,12 @@ export interface ResolveDestinationOptions {
   signal?: AbortSignal;
   lookup?: DnsLookup;
   allowPrivateAddresses?: boolean;
-  /** Explicit IP/CIDR entries that may exempt a restricted IP. */
-  explicitAllowEntries?: readonly HostEntry[];
+  /**
+   * Independent policy allow-list layers. When non-empty, EVERY layer must
+   * contain an explicit IP/CIDR entry permitting a restricted address
+   * (intersection across policy layers, never union).
+   */
+  explicitAllowLayers?: readonly (readonly HostEntry[])[];
 }
 
 function raceWithDeadline<T>(
@@ -631,9 +636,13 @@ export async function resolveDestination(
   let approvedPrivate = options.allowPrivateAddresses === true;
   for (const addr of canonicalAddresses) {
     if (!isRestrictedIp(addr)) continue;
+    const layers = options.explicitAllowLayers;
     const explicit =
-      options.explicitAllowEntries !== undefined &&
-      isExplicitlyAllowedAddress(options.explicitAllowEntries, addr, port);
+      layers !== undefined &&
+      layers.length > 0 &&
+      layers.every((entries) =>
+        isExplicitlyAllowedAddress(entries, addr, port),
+      );
     if (!options.allowPrivateAddresses && !explicit) {
       throw new TerminalDeskError(
         "URL_BLOCKED",
@@ -670,6 +679,6 @@ const HOST_NAME = new RegExp(`^${HOST_LABEL}(?:\\.${HOST_LABEL})*\\.?$`);
  */
 export function isTlsServerName(value: string): boolean {
   if (value.length === 0 || value.length > 253) return false;
-  if (value.toLowerCase() === "any") return false;
+  if (value.toLowerCase().replace(/\.$/, "") === "any") return false;
   return isIP(value) !== 0 || HOST_NAME.test(value);
 }

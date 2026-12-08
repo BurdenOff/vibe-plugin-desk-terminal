@@ -138,6 +138,7 @@ export class Display5250 {
     this.cursor = 0;
     this.address = 0;
     this.errorLine = null;
+    this.errorBytes = null;
     this.pendingRead = null;
   }
 

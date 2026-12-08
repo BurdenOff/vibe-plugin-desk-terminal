@@ -236,6 +236,24 @@ export class VtSession implements TerminalSession {
         ),
       );
     }
+    // Bind VT text targets to the active cursor row so a stale prompt scrolled
+    // above a shell prompt can never authorize secret entry (H3).
+    if ("text" in guard.target) {
+      const cursorLine = live.lines[live.cursor.row - 1] ?? "";
+      const prefixBeforeCursor = cursorLine.slice(
+        0,
+        Math.max(0, live.cursor.col - 1),
+      );
+      if (!prefixBeforeCursor.includes(guard.target.text.equals)) {
+        return Promise.reject(
+          new TerminalDeskError(
+            "TERMINAL_SECRET_FIELD_MISMATCH",
+            "The robot did not type the password: the prompt is not on the cursor's row",
+            { reason: "VT_CURSOR_ROW" },
+          ),
+        );
+      }
+    }
     this.channel.write(secret);
     return Promise.resolve();
   }
@@ -295,11 +313,12 @@ export class VtSession implements TerminalSession {
   }
 
   close(): Promise<void> {
-    if (!this.ended) {
-      this.ended = true;
-      this.channel.close();
-      this.changes.notify();
-    }
+    const wasOpen = !this.ended;
+    this.ended = true;
+    // Always invoke channel.close() so underlying transport disposal runs even if
+    // the remote shell closed first (M6).
+    this.channel.close();
+    if (wasOpen) this.changes.notify();
     if (!this.disposed) {
       this.disposed = true;
       this.terminal.dispose();

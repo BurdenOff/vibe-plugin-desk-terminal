@@ -48,22 +48,31 @@ const TLS: RobotCredentialTerminal = {
 };
 
 describe("s3270 strings (TM4)", () => {
-  test("quoted strings escape backslashes and quotes, so step text never ends the String() argument", () => {
-    expect(quoteS3270('a"b\\c')).toBe('"a\\"b\\\\c"');
+  test("quoted strings use \\uXXXX escapes only, so no printable text can break out of String() (TM4, H1)", () => {
+    expect(quoteS3270('a"b\\c')).toBe('"\\u0061\\u0022\\u0062\\u005c\\u0063"');
     const hostile = [
       '"); Quit("',
       "PF(3)",
       "Enter",
       '\\")Disconnect(',
+      '\\") Connect(evil:23)',
+      '\\\\") Connect(evil:23)',
+      "\\pf3\\n",
       "Connect(evil:23)",
       "a,b)c",
     ];
     for (const text of hostile) {
       const quoted = quoteS3270(text);
-      // Inside the quotes, every quote is escaped, so the argument ends only at the final quote.
+      expect(quoted).toMatch(/^"(\\u[0-9a-f]{4})*"$/);
       const inner = quoted.slice(1, -1);
-      expect(inner.replace(/\\\\/g, "").replace(/\\"/g, "")).not.toContain('"');
+      expect(inner).not.toContain('"');
+      expect(inner).not.toContain(")");
+      expect(inner).not.toContain("(");
+      expect(inner).not.toContain(";");
+      expect(inner).not.toContain(" ");
+      expect(inner).not.toContain("\\\\");
     }
+    expect(() => quoteS3270("😀")).toThrow("cannot type");
   });
 
   test("keys map to fixed actions; CTRL keys do not exist on a 3270", () => {
@@ -377,7 +386,7 @@ describe("S3270Session with a stand-in s3270", () => {
     expect(commands[0]).toBe(`Connect(L:${TEST_PUBLIC_IP}:992)`);
 
     await session.typeText('x"); Quit("');
-    expect(commands.at(-1)).toBe('String("x\\"); Quit(\\"")');
+    expect(commands.at(-1)).toBe(`String(${quoteS3270('x"); Quit("')})`);
     await session.moveCursor(4, 15);
     expect(commands.at(-1)).toBe("MoveCursor(3,14)");
     await session.eraseToEndOfField();
@@ -678,7 +687,7 @@ describe.skipIf(s3270Binary === null)(
       expect(connected.ok && connected.screen?.text).toContain(
         "FAKE TSO SIGN ON",
       );
-      const hostile = 'IB"M)(';
+      const hostile = 'IB\\"M)(';
       expect(
         (
           await run({

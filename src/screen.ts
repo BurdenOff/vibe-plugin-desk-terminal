@@ -261,6 +261,7 @@ export function maskSecrets(
   lines: string[],
   secrets: readonly string[],
   anchors?: readonly SecretEchoAnchor[],
+  onMatch?: (secretIndex: number) => void,
 ): string[] {
   const real = secrets
     .map((secret, index) => ({ secret, index }))
@@ -269,20 +270,22 @@ export function maskSecrets(
   const joined = lines.join("");
   const hidden = new Uint8Array(joined.length);
   const cols = lines[0]?.length ?? 0;
+  const matchedIndices = onMatch ? new Set<number>() : undefined;
 
-  const markAll = (needle: string): void => {
+  const markAll = (needle: string, secretIndex: number): void => {
     for (
       let at = joined.indexOf(needle);
       at >= 0;
       at = joined.indexOf(needle, at + 1)
     ) {
       hidden.fill(1, at, at + needle.length);
+      matchedIndices?.add(secretIndex);
     }
   };
 
-  for (const { secret } of real) {
+  for (const { secret, index } of real) {
     // 1. Always mask exact full occurrences (including wrapped across rows).
-    markAll(secret);
+    markAll(secret, index);
 
     // 2. Mask any contiguous substring of length >= 4 (covers partial prefixes,
     //    suffixes, and clipped/overwritten echoes without regex backtracking).
@@ -292,7 +295,7 @@ export function maskSecrets(
         const window = secret.slice(i, i + MIN_FRAGMENT_MASK_LENGTH);
         if (seen.has(window)) continue;
         seen.add(window);
-        markAll(window);
+        markAll(window, index);
       }
     }
 
@@ -315,6 +318,7 @@ export function maskSecrets(
           /\s/.test(nextChar)
         ) {
           hidden.fill(1, at, end);
+          matchedIndices?.add(index);
         }
       }
     }
@@ -333,8 +337,15 @@ export function maskSecrets(
       while (matched < limit && joined[start + matched] === secret[matched]) {
         matched++;
       }
-      if (matched > 0) hidden.fill(1, start, start + matched);
+      if (matched > 0) {
+        hidden.fill(1, start, start + matched);
+        matchedIndices?.add(anchor.secretIndex);
+      }
     }
+  }
+
+  if (onMatch && matchedIndices) {
+    for (const index of matchedIndices) onMatch(index);
   }
 
   const out: string[] = [];

@@ -55,6 +55,7 @@ import {
   ownerEntriesOf,
   resolveDestination,
   type DnsLookup,
+  type HostEntry,
   type ResolvedDestination,
 } from "./hosts.js";
 import { hasControls } from "./sanitize.js";
@@ -636,11 +637,16 @@ export class TerminalDeskBackend {
       );
     }
 
-    // Resolve destination IP(s) and block restricted ranges unless explicitly permitted (H2).
-    const explicitAllowEntries = [
-      ...(ownerEntriesOf(this.options.hostCheck) ?? []),
-      ...(ownerEntriesOf(context.checkHost) ?? []),
-    ];
+    // Resolve destination IP(s) and block restricted ranges unless explicitly permitted
+    // by EVERY configured allow-list policy layer (intersection, never union; H2).
+    const explicitAllowLayers: Array<readonly HostEntry[]> = [];
+    if (this.options.hostCheck) {
+      explicitAllowLayers.push(ownerEntriesOf(this.options.hostCheck) ?? []);
+    }
+    const callerEntries = ownerEntriesOf(context.checkHost);
+    if (callerEntries !== undefined) {
+      explicitAllowLayers.push(callerEntries);
+    }
     const destination = await resolveDestination({
       host: settings.host,
       port: settings.port,
@@ -650,7 +656,7 @@ export class TerminalDeskBackend {
       ...(this.options.allowPrivateAddresses
         ? { allowPrivateAddresses: true }
         : {}),
-      ...(explicitAllowEntries.length > 0 ? { explicitAllowEntries } : {}),
+      ...(explicitAllowLayers.length > 0 ? { explicitAllowLayers } : {}),
     });
 
     const host: TerminalHost = {
@@ -973,7 +979,7 @@ export class TerminalDeskBackend {
     target: TerminalTarget,
     secret: boolean,
   ): Promise<number | undefined> {
-    const snapshot = await entry.session.snapshot();
+    const snapshot = await this.masked(entry);
     const checked = validateTargetOnSnapshot(snapshot, target, secret);
     if (!snapshot.formatted || !checked.at) return undefined;
     await entry.session.moveCursor(checked.at.row, checked.at.col);
@@ -991,7 +997,7 @@ export class TerminalDeskBackend {
     action: Extract<TerminalAction, { type: "terminal.secret_fill" }>,
     context: TerminalActContext,
   ): Promise<void> {
-    const before = await entry.session.snapshot();
+    const before = await this.masked(entry);
     if (!screenHasText(before, action.expectedScreen)) {
       throw new TerminalDeskError(
         "TERMINAL_SECRET_FIELD_MISMATCH",
@@ -1032,7 +1038,7 @@ export class TerminalDeskBackend {
     }
 
     // Re-verify live screen state AFTER resolving the secret (H3).
-    const afterResolve = await entry.session.snapshot();
+    const afterResolve = await this.masked(entry);
     verifyLiveScreenMatches(
       before,
       afterResolve,
@@ -1060,9 +1066,10 @@ export class TerminalDeskBackend {
     // Remember the secret in bounded byte storage before writing so even an
     // echo that arrives during the write is masked (M1).
     const record = this.retainSecret(entry, secret, vtAnchor);
-    let writeStarted = false;
+    let mayHaveWritten = false;
     try {
       if (entry.session.secretWrite) {
+        mayHaveWritten = true;
         await entry.session.secretWrite(guard, secret);
         return;
       }
@@ -1071,16 +1078,16 @@ export class TerminalDeskBackend {
         await entry.session.eraseToEndOfField();
       }
       // Final live check immediately before writing (H3).
-      const preWrite = await entry.session.snapshot();
+      const preWrite = await this.masked(entry);
       verifyPreWriteSnapshot(before, preWrite, action, precheck, secret.length);
-      writeStarted = true;
+      mayHaveWritten = true;
       await entry.session.typeText(secret);
     } catch (err) {
-      if (
-        !writeStarted ||
-        (err instanceof TerminalDeskError &&
-          err.code === "TERMINAL_SECRET_FIELD_MISMATCH")
-      ) {
+      const preWriteRejection =
+        err instanceof TerminalDeskError &&
+        (err.code === "TERMINAL_SECRET_FIELD_MISMATCH" ||
+          err.detail?.reason === "CODE_PAGE_CHARACTER");
+      if (!mayHaveWritten || preWriteRejection) {
         this.evictSecretRecord(entry, record);
       }
       throw err;
@@ -1127,10 +1134,13 @@ export class TerminalDeskBackend {
     const now = Date.now();
     this.pruneSecrets(entry, now);
     const encoded = textEncoder.encode(secret);
-    const bytes =
-      encoded.byteLength > this.maxRetainedSecretBytes
-        ? encoded.slice(0, this.maxRetainedSecretBytes)
-        : encoded;
+    let bytes: Uint8Array;
+    if (encoded.byteLength > this.maxRetainedSecretBytes) {
+      bytes = encoded.slice(0, this.maxRetainedSecretBytes);
+      encoded.fill(0);
+    } else {
+      bytes = encoded;
+    }
     let totalBytes = entry.secrets.reduce(
       (sum, rec) => sum + rec.bytes.byteLength,
       0,
@@ -1180,7 +1190,8 @@ export class TerminalDeskBackend {
 
   private async masked(entry: Entry): Promise<ScreenSnapshot> {
     const snapshot = await entry.session.snapshot();
-    this.pruneSecrets(entry);
+    const now = Date.now();
+    this.pruneSecrets(entry, now);
     if (entry.secrets.length === 0) return snapshot;
     const decoded: string[] = [];
     const anchors: SecretEchoAnchor[] = [];
@@ -1194,9 +1205,14 @@ export class TerminalDeskBackend {
         });
       }
     });
+    const lines = maskSecrets(snapshot.lines, decoded, anchors, (index) => {
+      // Refresh retention TTL while an echoed secret is still actively visible on screen.
+      const record = entry.secrets[index];
+      if (record) record.expiresAt = now + this.secretRetentionMs;
+    });
     return {
       ...snapshot,
-      lines: maskSecrets(snapshot.lines, decoded, anchors),
+      lines,
     };
   }
 
@@ -1252,6 +1268,28 @@ function validateTargetOnSnapshot(
         "On a VT screen, text is typed at the cursor; the position is not on the cursor's row",
         { reason: "VT_CURSOR_ROW" },
       );
+    }
+    if (secret && "text" in target) {
+      // On VT secret_fill, the prompt text MUST be on the active cursor row
+      // before the cursor so a stale prompt scrolled above a shell prompt
+      // cannot authorize typing the secret into the shell (H3).
+      const cursorRow = snapshot.cursor.row;
+      const cursorLine = snapshot.lines[cursorRow - 1] ?? "";
+      const beforeCursor = cursorLine.slice(
+        0,
+        Math.max(0, snapshot.cursor.col - 1),
+      );
+      const matchCol = beforeCursor.indexOf(target.text.equals);
+      const regionOk =
+        target.text.region === undefined || resolved.row === cursorRow;
+      if (matchCol < 0 || !regionOk) {
+        throw new TerminalDeskError(
+          "TERMINAL_SECRET_FIELD_MISMATCH",
+          "The robot did not type the password: the prompt is not on the cursor's row",
+          { reason: "VT_CURSOR_ROW" },
+        );
+      }
+      return { row: cursorRow, col: matchCol + 1 };
     }
     return { row: resolved.row, col: resolved.col };
   }
