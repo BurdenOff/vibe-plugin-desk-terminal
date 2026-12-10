@@ -22,6 +22,7 @@ import {
   resolveDestination,
   type DnsLookup,
 } from "./hosts.js";
+import { writeBounded } from "./outbound.js";
 import type { VtChannel } from "./vt.js";
 
 /** The OpenSSH SHA-256 fingerprint of a raw public key: `SHA256:` and unpadded base64. */
@@ -262,7 +263,7 @@ function sshChannel(client: Client, channel: ClientChannel): VtChannel {
 
   return {
     write: (data) => {
-      channel.write(data);
+      if (!disposed) writeBounded(channel, data, onEnded);
     },
     onData: (listener) => {
       channel.on("data", (chunk: Buffer) =>

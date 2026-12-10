@@ -262,6 +262,8 @@ export function maskSecrets(
   secrets: readonly string[],
   anchors?: readonly SecretEchoAnchor[],
   onMatch?: (secretIndex: number) => void,
+  /** Whether only the whole secret is masked, and no part of it. */
+  wholeOnly?: (secretIndex: number) => boolean,
 ): string[] {
   const real = secrets
     .map((secret, index) => ({ secret, index }))
@@ -286,6 +288,7 @@ export function maskSecrets(
   for (const { secret, index } of real) {
     // 1. Always mask exact full occurrences (including wrapped across rows).
     markAll(secret, index);
+    if (wholeOnly?.(index)) continue;
 
     // 2. Mask any contiguous substring of length >= 4 (covers partial prefixes,
     //    suffixes, and clipped/overwritten echoes without regex backtracking).

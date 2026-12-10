@@ -107,6 +107,9 @@ export type HostRequest =
   | { kind: "saveScreen" }
   | { kind: "query" };
 
+/** The most cell writes and field visits one record may cause: some hundred full screens. */
+export const MAX_RECORD_WORK = 1_000_000;
+
 export class Display5250 {
   readonly rows: number;
   readonly cols: number;
@@ -121,6 +124,8 @@ export class Display5250 {
   /** Set while the host waits for an AID (after a read command). */
   pendingRead: number | null = null;
   errorLine: string | null = null;
+  /** Work done for the record being applied (a record is applied to a fresh clone). */
+  private work = 0;
 
   constructor(rows: number, cols: number) {
     this.rows = rows;
@@ -130,8 +135,16 @@ export class Display5250 {
     this.attributeAt = new Uint8Array(this.size);
   }
 
+  /** Count work a record asks for: a few bytes can ask for a whole screen of it (BOFF-20123). */
+  private charge(units: number): void {
+    this.work += units;
+    if (this.work > MAX_RECORD_WORK)
+      throw new StreamError("the record asks for too much work");
+  }
+
   /** Clear the screen and the format table. */
   clearUnit(): void {
+    this.charge(this.size);
     this.chars.fill(0);
     this.attributeAt.fill(0);
     this.fields = [];
@@ -151,6 +164,7 @@ export class Display5250 {
   private put(byte: number): void {
     if (this.address >= this.size)
       throw new StreamError("write past the screen");
+    this.charge(1);
     this.chars[this.address] = byte;
     this.attributeAt[this.address] = isAttributeByte(byte) ? 1 : 0;
     this.address++;
@@ -251,6 +265,7 @@ export class Display5250 {
     // CC1 and CC2. CC1 bits 0xE0 can reset MDT flags; the subset resets them on 0x40-0x60 values.
     const cc1 = reader.byte();
     reader.byte();
+    this.charge(this.fields.length);
     if ((cc1 & 0xe0) !== 0)
       for (const field of this.fields) field.modified = false;
     let icSet = false;
@@ -353,6 +368,7 @@ export class Display5250 {
     if (start >= this.size || length < 1 || start + length > this.size)
       throw new StreamError("SF length");
     const end = start + length;
+    this.charge(this.fields.length);
     const remaining = this.fields.filter((f) => f.start !== start);
     for (const other of remaining) {
       const otherAttr = other.start - 1;
@@ -531,6 +547,7 @@ export class Display5250 {
     if (reader.byte() !== this.rows || reader.byte() !== this.cols)
       throw new StreamError("saved screen size");
     const cursor = (reader.byte() << 8) | reader.byte();
+    this.charge(this.size);
     const chars = reader.take(this.size);
     const count = reader.byte();
     const fields: Field5250[] = [];
