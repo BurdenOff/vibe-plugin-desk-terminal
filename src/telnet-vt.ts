@@ -9,6 +9,7 @@ import type { TLSSocket } from "node:tls";
 import type { RobotCredentialTerminal } from "@burdenoff/ui-engine/terminal";
 
 import { TerminalDeskError } from "./errors.js";
+import { InboundPump } from "./inbound.js";
 import { writeBounded } from "./outbound.js";
 import {
   OPT_BINARY,
@@ -86,10 +87,21 @@ function telnetChannel(
   };
   // A reset after the connection opened ends the session (the close listener fires).
   socket.on("error", () => socket.destroy());
-  socket.on("data", (chunk: Buffer) => {
-    const reply = parser.push(chunk);
-    if (reply.length > 0) send(reply);
+  const inbound = new InboundPump({
+    source: socket,
+    sliceBytes: 16 * 1024,
+    overflow: () => socket.destroy(),
+    process: (bytes) => {
+      const reply = parser.push(bytes);
+      if (parser.overlong) {
+        inbound.stop();
+        socket.destroy();
+      } else if (reply.length > 0) send(reply);
+      return bytes.length;
+    },
   });
+  socket.on("data", (chunk: Buffer) => inbound.push(chunk));
+  socket.on("close", () => inbound.stop());
   return {
     write: (data) => {
       send(telnetEncode(new TextEncoder().encode(data), false));
@@ -101,12 +113,13 @@ function telnetChannel(
       socket.on("close", listener);
     },
     pause: () => {
-      socket.pause?.();
+      inbound.pause();
     },
     resume: () => {
-      socket.resume?.();
+      inbound.resume();
     },
     close: () => {
+      inbound.stop();
       socket.destroy();
     },
   };

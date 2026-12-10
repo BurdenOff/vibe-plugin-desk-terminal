@@ -209,6 +209,9 @@ export class FakeSession implements TerminalSession {
 export class FakeSocket extends EventEmitter {
   readonly written: Uint8Array[] = [];
   destroyed = false;
+  /** Whether the code stopped reading, and how often it did. */
+  paused = false;
+  pauses = 0;
 
   constructor(
     options: { secure?: boolean; fail?: Error; silent?: boolean } = {},
@@ -228,6 +231,17 @@ export class FakeSocket extends EventEmitter {
         : Uint8Array.from(data),
     );
     return true;
+  }
+
+  pause(): this {
+    this.paused = true;
+    this.pauses++;
+    return this;
+  }
+
+  resume(): this {
+    this.paused = false;
+    return this;
   }
 
   receive(bytes: ArrayLike<number>): void {
@@ -250,7 +264,7 @@ export class FakeSocket extends EventEmitter {
   /** Stand in for a `net.Socket` where a factory's type wants one. */
   asSocket(): Socket {
     // The fake implements the members the code under test uses (on, once,
-    // removeListener, write, destroy); a full Socket is not needed in a unit test.
+    // removeListener, write, pause, resume, destroy); a full Socket is not needed in a unit test.
     return this as unknown as Socket;
   }
 }

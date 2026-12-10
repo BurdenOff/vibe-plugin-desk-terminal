@@ -126,6 +126,8 @@ export class Display5250 {
   errorLine: string | null = null;
   /** Work done for the record being applied (a record is applied to a fresh clone). */
   private work = 0;
+  /** What the last record cost, refused or not: the copy it was applied to and its own work. */
+  lastRecordWork = 0;
 
   constructor(rows: number, cols: number) {
     this.rows = rows;
@@ -198,9 +200,13 @@ export class Display5250 {
   /** Parse one record's data (after the record header) atomically. Returns what the host asks for. */
   applyRecord(data: Uint8Array): HostRequest[] {
     const staged = this.clone();
-    const requests = staged.applyRecordInPlace(data);
-    this.commitFrom(staged);
-    return requests;
+    try {
+      const requests = staged.applyRecordInPlace(data);
+      this.commitFrom(staged);
+      return requests;
+    } finally {
+      this.lastRecordWork = this.size + this.fields.length + staged.work;
+    }
   }
 
   private applyRecordInPlace(data: Uint8Array): HostRequest[] {

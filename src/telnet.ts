@@ -6,7 +6,8 @@
  * from a fixed allow-list: an option the client does not list is refused
  * (DONT/WONT), so a host cannot switch on anything else (environment
  * variables, forwarding, linemode, charset). Sub-negotiations are capped at
- * 1 KiB; anything longer is dropped.
+ * 1 KiB; a host that sends a longer one, or one that never ends, is cut off
+ * (`overlong`).
  */
 
 export const IAC = 0xff;
@@ -60,7 +61,13 @@ export class TelnetParser {
     private readonly onRecord: () => void = () => {},
   ) {}
 
+  /** The host sent a sub-negotiation past the cap: the caller ends the session. */
+  get overlong(): boolean {
+    return this.subTooLong;
+  }
+
   push(input: Uint8Array): Uint8Array {
+    if (this.subTooLong) return new Uint8Array(0);
     const replies: number[] = [];
     let data: number[] = [];
     const flush = () => {
@@ -89,7 +96,6 @@ export class TelnetParser {
             this.state = "option";
           } else if (byte === SB) {
             this.sub = [];
-            this.subTooLong = false;
             this.state = "sb";
           } else {
             if (byte === EOR) {
@@ -119,6 +125,7 @@ export class TelnetParser {
           }
           break;
       }
+      if (this.subTooLong) break;
     }
     flush();
     return Uint8Array.from(replies);
@@ -151,7 +158,6 @@ export class TelnetParser {
   }
 
   private subnegotiation(): number[] {
-    if (this.subTooLong) return [];
     const [option, verb] = this.sub;
     if (
       option === OPT_TTYPE &&

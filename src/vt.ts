@@ -9,6 +9,7 @@
  * position report or device attributes. Screen text is read from the
  * emulator's buffer with control characters removed. Scrollback is capped at
  * 10,000 lines, and pending inbound bytes are bounded with backpressure (M3).
+ * A string sequence that never ends ends the session.
  */
 import { Terminal } from "@xterm/headless";
 import type {
@@ -138,6 +139,10 @@ export class VtSession implements TerminalSession {
     this.channel.onData((text) => {
       if (this.disposed || this.ended) return;
       const clean = this.filter.push(text);
+      if (this.filter.overlong) {
+        void this.close();
+        return;
+      }
       if (clean.length === 0) return;
       const byteLength = Buffer.byteLength(clean, "utf8");
       if (this.pendingBytes + byteLength > this.maxPendingBytes) {
