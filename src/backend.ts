@@ -90,13 +90,17 @@ export const DEFAULT_MAX_QUEUED_ACTIONS = 32;
 export const DEFAULT_MAX_TOTAL_QUEUED_ACTIONS = 128;
 
 /** Default cap on retained secret entries per session (M1). */
-export const DEFAULT_MAX_RETAINED_SECRETS = 8;
+export const DEFAULT_MAX_RETAINED_SECRETS = 64;
 
 /** Default cap on retained secret bytes per session (M1). */
-export const DEFAULT_MAX_RETAINED_SECRET_BYTES = 4_096;
+export const DEFAULT_MAX_RETAINED_SECRET_BYTES = 64 * 1024;
 
-/** Default lifetime of a retained secret buffer before automatic zeroing/eviction (M1). */
-export const DEFAULT_SECRET_RETENTION_MS = 5 * 60_000;
+/**
+ * Default lifetime of a retained secret buffer. A screen can show an old echo for as long as its
+ * session is open, so by default a secret is masked until the session closes, which zeroes it
+ * (BOFF-20123); a day is far past any session.
+ */
+export const DEFAULT_SECRET_RETENTION_MS = 24 * 60 * 60_000;
 
 /**
  * How long a disconnect, a replacing connect, the kill switch or a stop waits
@@ -245,9 +249,9 @@ export interface TerminalDeskBackendOptions {
   maxQueuedActions?: number;
   /** Maximum queued actions across all sessions (default 128, M4). */
   maxTotalQueuedActions?: number;
-  /** Maximum retained secrets per session for echo masking (default 8, M1). */
+  /** Maximum retained secrets per session for echo masking (default 64, M1). */
   maxRetainedSecrets?: number;
-  /** Maximum total retained secret bytes per session (default 4096, M1). */
+  /** Maximum total retained secret bytes per session (default 65536, M1). A longer secret is refused. */
   maxRetainedSecretBytes?: number;
   /** Lifetime in ms of retained secret buffers before eviction and zeroing (M1). */
   secretRetentionMs?: number;
@@ -279,6 +283,8 @@ interface SecretRecord {
   bytes: Uint8Array;
   /** Entry position on an unformatted (VT) screen for short partial-echo masking. */
   vtAnchor?: { row: number; col: number };
+  /** Mask only the whole secret: it was never typed here, so no part of it is an echo. */
+  wholeOnly?: boolean;
   /** Epoch ms when this secret record expires. */
   expiresAt: number;
 }
@@ -685,6 +691,7 @@ export class TerminalDeskBackend {
       }
     }
     this.checkAttempt(attempt);
+    let loginPassword: string | undefined;
     const session = await this.open(
       settings,
       connection,
@@ -692,6 +699,9 @@ export class TerminalDeskBackend {
       signal,
       context,
       destination,
+      (password) => {
+        loginPassword = password;
+      },
     );
     try {
       this.checkAttempt(attempt);
@@ -712,6 +722,14 @@ export class TerminalDeskBackend {
       queue: Promise.resolve(),
       queuedCount: 0,
     };
+    // A host that prints the password it was signed in with must not show it to the caller.
+    if (
+      loginPassword !== undefined &&
+      textEncoder.encode(loginPassword).byteLength <=
+        this.maxRetainedSecretBytes
+    ) {
+      this.retainSecret(entry, loginPassword, undefined, true);
+    }
     this.sessions.set(key, entry);
     this.touch(key, entry);
     this.options.onEvent?.({ kind: "opened", protocol: settings.protocol });
@@ -746,6 +764,7 @@ export class TerminalDeskBackend {
     signal: AbortSignal,
     context: TerminalActContext,
     destination: ResolvedDestination,
+    onPassword: (password: string) => void,
   ): Promise<TerminalSession> {
     const { openers } = this.options;
     const timeoutMs = this.remainingConnectMs(attempt);
@@ -800,6 +819,7 @@ export class TerminalDeskBackend {
         const login: SshLogin = isKey
           ? { username, privateKey: secret }
           : { username, password: secret };
+        if (!isKey) onPassword(secret);
         return openers.ssh(
           settings,
           login,
@@ -1130,16 +1150,19 @@ export class TerminalDeskBackend {
     entry: Entry,
     secret: string,
     vtAnchor?: { row: number; col: number },
+    wholeOnly = false,
   ): SecretRecord {
     const now = Date.now();
     this.pruneSecrets(entry, now);
-    const encoded = textEncoder.encode(secret);
-    let bytes: Uint8Array;
-    if (encoded.byteLength > this.maxRetainedSecretBytes) {
-      bytes = encoded.slice(0, this.maxRetainedSecretBytes);
-      encoded.fill(0);
-    } else {
-      bytes = encoded;
+    const bytes = textEncoder.encode(secret);
+    if (bytes.byteLength > this.maxRetainedSecretBytes) {
+      // One that cannot be masked whole is not typed at all.
+      bytes.fill(0);
+      throw new TerminalDeskError(
+        "TERMINAL_SECRET_FIELD_MISMATCH",
+        "The robot did not type the password: it is too long",
+        { reason: "SECRET_TOO_LONG" },
+      );
     }
     let totalBytes = entry.secrets.reduce(
       (sum, rec) => sum + rec.bytes.byteLength,
@@ -1159,6 +1182,7 @@ export class TerminalDeskBackend {
     const record: SecretRecord = {
       bytes,
       ...(vtAnchor ? { vtAnchor } : {}),
+      ...(wholeOnly ? { wholeOnly } : {}),
       expiresAt: now + this.secretRetentionMs,
     };
     entry.secrets.push(record);
@@ -1205,11 +1229,17 @@ export class TerminalDeskBackend {
         });
       }
     });
-    const lines = maskSecrets(snapshot.lines, decoded, anchors, (index) => {
-      // Refresh retention TTL while an echoed secret is still actively visible on screen.
-      const record = entry.secrets[index];
-      if (record) record.expiresAt = now + this.secretRetentionMs;
-    });
+    const lines = maskSecrets(
+      snapshot.lines,
+      decoded,
+      anchors,
+      (index) => {
+        // Refresh retention TTL while an echoed secret is still actively visible on screen.
+        const record = entry.secrets[index];
+        if (record) record.expiresAt = now + this.secretRetentionMs;
+      },
+      (index) => entry.secrets[index]?.wholeOnly === true,
+    );
     return {
       ...snapshot,
       lines,

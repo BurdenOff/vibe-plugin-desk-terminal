@@ -22,6 +22,7 @@ import type {
 } from "@burdenoff/ui-engine/terminal";
 
 import { TerminalDeskError } from "../errors.js";
+import { writeBounded } from "../outbound.js";
 import { stripControls } from "../sanitize.js";
 import {
   resolveTarget,
@@ -264,7 +265,7 @@ export class Tn5250Session implements TerminalSession {
     );
     socket.on("data", (chunk: Buffer) => {
       const reply = this.parser.push(chunk);
-      if (reply.length > 0 && !this.ended) socket.write(reply);
+      if (reply.length > 0 && !this.ended) this.write(reply);
     });
     socket.on("error", () => socket.destroy());
     socket.on("close", () => {
@@ -414,7 +415,12 @@ export class Tn5250Session implements TerminalSession {
       ...recordHeader(data.length, opcode, flags),
       ...Array.from(data),
     ]);
-    this.socket.write(telnetEncode(record, true));
+    this.write(telnetEncode(record, true));
+  }
+
+  /** Send bytes, or cut off a host that asks for more than it reads. */
+  private write(bytes: Uint8Array): void {
+    writeBounded(this.socket, bytes, () => this.socket.destroy());
   }
 
   private buildSnapshot(): ScreenSnapshot {

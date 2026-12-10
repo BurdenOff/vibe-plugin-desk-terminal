@@ -8,6 +8,8 @@ import type { TLSSocket } from "node:tls";
 
 import type { RobotCredentialTerminal } from "@burdenoff/ui-engine/terminal";
 
+import { TerminalDeskError } from "./errors.js";
+import { writeBounded } from "./outbound.js";
 import {
   OPT_BINARY,
   OPT_ECHO,
@@ -40,6 +42,13 @@ export interface OpenTelnetVtOptions {
 export async function openTelnetVt(
   options: OpenTelnetVtOptions,
 ): Promise<VtChannel> {
+  // Telnet is never encrypted, so the connection itself must allow that, whoever opens it.
+  if (options.settings.allowPlaintext !== true) {
+    throw new TerminalDeskError(
+      "TERMINAL_PLAINTEXT_NOT_ALLOWED",
+      "The connection does not allow an unencrypted terminal",
+    );
+  }
   const socket = await openStream({
     settings: options.settings,
     timeoutMs: options.timeoutMs,
@@ -72,16 +81,18 @@ function telnetChannel(
       for (const listener of listeners) listener(text);
     },
   );
+  const send = (bytes: Uint8Array): void => {
+    if (!socket.destroyed) writeBounded(socket, bytes, () => socket.destroy());
+  };
   // A reset after the connection opened ends the session (the close listener fires).
   socket.on("error", () => socket.destroy());
   socket.on("data", (chunk: Buffer) => {
     const reply = parser.push(chunk);
-    if (reply.length > 0 && !socket.destroyed) socket.write(reply);
+    if (reply.length > 0) send(reply);
   });
   return {
     write: (data) => {
-      if (!socket.destroyed)
-        socket.write(telnetEncode(new TextEncoder().encode(data), false));
+      send(telnetEncode(new TextEncoder().encode(data), false));
     },
     onData: (listener) => {
       listeners.push(listener);
