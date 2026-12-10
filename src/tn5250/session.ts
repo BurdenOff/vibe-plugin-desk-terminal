@@ -10,7 +10,8 @@
  *   checked and the data goes through `Display5250`, which bounds-checks
  *   every length and address (document 30 TM5). A record that fails a check
  *   is dropped whole; a host that sends more than 64 KiB in one record, or
- *   whose records never end, is cut off.
+ *   whose records never end, is cut off. A host that sends records faster
+ *   than they are worth reading is read more slowly (`inbound.ts`).
  * - Non-display fields are blanked in every screen read (TM1).
  */
 import type { Socket } from "node:net";
@@ -22,6 +23,7 @@ import type {
 } from "@burdenoff/ui-engine/terminal";
 
 import { TerminalDeskError } from "../errors.js";
+import { InboundPump } from "../inbound.js";
 import { writeBounded } from "../outbound.js";
 import { stripControls } from "../sanitize.js";
 import {
@@ -235,6 +237,9 @@ export class Tn5250Session implements TerminalSession {
   private readonly codePage: CodePage;
   private readonly parser: TelnetParser;
   private readonly changes = new ChangeSignal();
+  private readonly inbound: InboundPump;
+  /** What the host's records have cost so far, for the pump. */
+  private work = 0;
   private record: number[] = [];
   private recordTooLong = false;
   private ended = false;
@@ -263,15 +268,30 @@ export class Tn5250Session implements TerminalSession {
       (bytes) => this.onData(bytes),
       () => this.onRecord(),
     );
-    socket.on("data", (chunk: Buffer) => {
-      const reply = this.parser.push(chunk);
-      if (reply.length > 0 && !this.ended) this.write(reply);
+    this.inbound = new InboundPump({
+      source: socket,
+      sliceBytes: 1024,
+      overflow: () => socket.destroy(),
+      process: (bytes) => this.receive(bytes),
     });
+    socket.on("data", (chunk: Buffer) => this.inbound.push(chunk));
     socket.on("error", () => socket.destroy());
     socket.on("close", () => {
       this.ended = true;
+      this.inbound.stop();
       this.changes.notify();
     });
+  }
+
+  /** Work through bytes from the host. Returns what they cost. */
+  private receive(bytes: Uint8Array): number {
+    const before = this.work;
+    const reply = this.parser.push(bytes);
+    if (this.parser.overlong) {
+      this.inbound.stop();
+      this.socket.destroy();
+    } else if (reply.length > 0 && !this.ended) this.write(reply);
+    return bytes.length + this.work - before;
   }
 
   /** Open the stream, negotiate and wait for the host's first screen. */
@@ -368,8 +388,13 @@ export class Tn5250Session implements TerminalSession {
     try {
       const record = parseRecord(bytes);
       opcode = record.opcode;
-      if (record.data.length > 0)
-        requests = this.display.applyRecord(record.data);
+      if (record.data.length > 0) {
+        try {
+          requests = this.display.applyRecord(record.data);
+        } finally {
+          this.work += this.display.lastRecordWork;
+        }
+      }
       this.painted = true;
       this.hostRevision++;
     } catch (err) {
@@ -420,6 +445,7 @@ export class Tn5250Session implements TerminalSession {
 
   /** Send bytes, or cut off a host that asks for more than it reads. */
   private write(bytes: Uint8Array): void {
+    this.work += bytes.length;
     writeBounded(this.socket, bytes, () => this.socket.destroy());
   }
 
@@ -676,6 +702,7 @@ export class Tn5250Session implements TerminalSession {
   close(): Promise<void> {
     if (!this.ended) {
       this.ended = true;
+      this.inbound.stop();
       this.socket.destroy();
       this.changes.notify();
     }

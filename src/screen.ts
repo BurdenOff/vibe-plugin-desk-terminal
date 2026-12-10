@@ -141,6 +141,42 @@ export function fieldAt(
   });
 }
 
+/**
+ * Whether text typed from a position inside an input field lands in a
+ * non-display field: that field itself, or one after it, when the text is
+ * longer than the fields before (a 3270 keeps typing in the next field).
+ */
+export function reachesHiddenField(
+  snapshot: ScreenSnapshot,
+  field: ScreenField,
+  at: { row: number; col: number },
+  length: number,
+): boolean {
+  if (field.hidden) return true;
+  const inputs = snapshot.fields.filter((f) => !f.protected);
+  const first = inputs.indexOf(field);
+  let left = length - roomInField(snapshot, field, at.row, at.col);
+  for (let i = 1; left > 0 && i < inputs.length; i++) {
+    const next = inputs[(first + i) % inputs.length];
+    if (!next) return false;
+    if (next.hidden) return true;
+    left -= next.length;
+  }
+  return false;
+}
+
+/** A line that asks for a secret: the word, perhaps a remark or whom it is for, and a colon at the end. */
+const PASSWORD_PROMPT =
+  /(?:password|passwd|passcode|passphrase|\bpin|\botp|\btoken|\bsecret|\b(?:verification|security|access|auth|authentication) code)(?:\s*\((?!\s*y(?:es)?\s*\/)[^()]*\))?(?:\s+(?:again|for|of)\b.*)?\s*:\s*$/i;
+
+/** Whether the text before the cursor asks for a password, on a screen that has no fields to tell. */
+export function atPasswordPrompt(snapshot: ScreenSnapshot): boolean {
+  const line = snapshot.lines[snapshot.cursor.row - 1] ?? "";
+  return PASSWORD_PROMPT.test(
+    line.slice(0, Math.max(0, snapshot.cursor.col - 1)),
+  );
+}
+
 function notFound(reason: string, message: string): TerminalDeskError {
   return new TerminalDeskError("TARGET_NOT_FOUND", message, { reason });
 }

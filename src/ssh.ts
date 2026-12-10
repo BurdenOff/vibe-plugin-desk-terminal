@@ -12,6 +12,7 @@
  *   before dialing so `ssh2` cannot re-resolve DNS to a restricted address (H2).
  */
 import { createHash } from "node:crypto";
+import type { Readable } from "node:stream";
 
 import { Client, type ClientChannel } from "ssh2";
 
@@ -22,6 +23,7 @@ import {
   resolveDestination,
   type DnsLookup,
 } from "./hosts.js";
+import { InboundPump } from "./inbound.js";
 import { writeBounded } from "./outbound.js";
 import type { VtChannel } from "./vt.js";
 
@@ -224,10 +226,12 @@ function sshChannel(client: Client, channel: ClientChannel): VtChannel {
   const errDecoder = new TextDecoder("utf-8");
   let disposed = false;
   const closeListeners: Array<() => void> = [];
+  const inbound: InboundPump[] = [];
 
   const disposeTransport = () => {
     if (disposed) return;
     disposed = true;
+    for (const pump of inbound) pump.stop();
     try {
       channel.close();
     } catch {
@@ -261,30 +265,42 @@ function sshChannel(client: Client, channel: ClientChannel): VtChannel {
   channel.on("close", onEnded);
   client.on("close", onEnded);
 
+  const read = (
+    stream: Pick<Readable, "on" | "pause" | "resume">,
+    text: TextDecoder,
+    listener: (text: string) => void,
+  ) => {
+    const pump = new InboundPump({
+      source: stream,
+      sliceBytes: 16 * 1024,
+      overflow: onEnded,
+      process: (bytes) => {
+        listener(text.decode(bytes, { stream: true }));
+        return bytes.length;
+      },
+    });
+    inbound.push(pump);
+    stream.on("data", (chunk: Buffer) => pump.push(chunk));
+  };
+
   return {
     write: (data) => {
       if (!disposed) writeBounded(channel, data, onEnded);
     },
     onData: (listener) => {
-      channel.on("data", (chunk: Buffer) =>
-        listener(decoder.decode(chunk, { stream: true })),
-      );
+      read(channel, decoder, listener);
       // stderr of an interactive shell is part of what the person would see.
-      channel.stderr.on("data", (chunk: Buffer) =>
-        listener(errDecoder.decode(chunk, { stream: true })),
-      );
+      read(channel.stderr, errDecoder, listener);
     },
     onClose: (listener) => {
       if (notified) listener();
       else closeListeners.push(listener);
     },
     pause: () => {
-      channel.pause();
-      channel.stderr.pause();
+      for (const pump of inbound) pump.pause();
     },
     resume: () => {
-      channel.resume();
-      channel.stderr.resume();
+      for (const pump of inbound) pump.resume();
     },
     close: () => {
       disposeTransport();

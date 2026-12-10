@@ -40,6 +40,9 @@ export function hasControls(text: string): boolean {
 const ESC = 0x1b;
 const BEL = 0x07;
 
+/** The longest string sequence a host may send: far more than a title, a link or a clipboard needs. */
+export const MAX_CONTROL_STRING = 1024 * 1024;
+
 type FilterState = "text" | "esc" | "string" | "stringEsc";
 
 /**
@@ -48,16 +51,27 @@ type FilterState = "text" | "esc" | "string" | "stringEsc";
  * clipboard (OSC 52), hyperlinks (OSC 8) and window titles), DCS (`ESC P`),
  * SOS (`ESC X`), PM (`ESC ^`) and APC (`ESC _`), and their 8-bit C1 forms.
  * A string ends at BEL or ST (`ESC \` or U+009C). The filter keeps its state
- * between chunks, so a sequence split across reads is still dropped.
+ * between chunks, so a sequence split across reads is still dropped. A host
+ * whose string passes `MAX_CONTROL_STRING` is cut off (`overlong`).
  */
 export class VtStreamFilter {
   private state: FilterState = "text";
+  private stringLength = 0;
+
+  /** The host sent a string past the cap, or one that never ends: the caller ends the session. */
+  get overlong(): boolean {
+    return this.stringLength > MAX_CONTROL_STRING;
+  }
 
   /** The chunk with string sequences removed. */
   push(chunk: string): string {
     let out = "";
     for (const char of chunk) {
       const code = char.codePointAt(0) ?? 0;
+      if (this.state === "string" || this.state === "stringEsc") {
+        this.stringLength++;
+        if (this.overlong) break;
+      }
       switch (this.state) {
         case "text":
           if (code === ESC) {
@@ -89,7 +103,7 @@ export class VtStreamFilter {
           }
           break;
         case "string":
-          // Everything inside a string is dropped, however long it runs.
+          // Everything inside a string is dropped.
           if (code === BEL || code === 0x9c) {
             this.state = "text";
           } else if (code === ESC) {
@@ -107,6 +121,7 @@ export class VtStreamFilter {
 
   private enterString(): void {
     this.state = "string";
+    this.stringLength = 0;
   }
 }
 

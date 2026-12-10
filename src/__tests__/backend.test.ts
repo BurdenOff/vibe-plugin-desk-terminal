@@ -632,6 +632,121 @@ describe("type, key, read and wait", () => {
     expect(reasonOf(bad)).toBe("NOT_AN_INPUT_FIELD");
   });
 
+  test("TM1: plain text does not go into a hidden field, however the step names it", async () => {
+    const h = harness();
+    await act(h, connect, context(TN3270));
+    for (const target of [
+      { field: { afterLabel: "CANARY ===>" } },
+      { field: { at: { row: 3, col: 15 } } },
+      { position: { row: 3, col: 15 } },
+      { position: { row: 3, col: 20 } },
+    ]) {
+      const result = await act(
+        h,
+        {
+          type: "terminal.type",
+          target: { by: "terminal", ...target },
+          text: "hunter2",
+        },
+        context(TN3270),
+      );
+      expect([codeOf(result), reasonOf(result)]).toEqual([
+        "UNSUPPORTED_ON_DESK",
+        "SECRET_TARGET",
+      ]);
+    }
+    // Nor past the end of a displayed field into the hidden one after it.
+    const user = (text: string) =>
+      act(
+        h,
+        {
+          type: "terminal.type",
+          target: { by: "terminal", field: { at: { row: 2, col: 15 } } },
+          text,
+        },
+        context(TN3270),
+      );
+    expect(reasonOf(await user("IBMUSER hunter2"))).toBe("SECRET_TARGET");
+    const calls = h.sessions[0]?.calls.join(" ");
+    expect(calls).not.toContain("move");
+    expect(calls).not.toContain("type");
+    expect((await user("IBMUSER8")).ok).toBe(true);
+  });
+
+  test("text longer than its field still runs on into fields that are displayed", async () => {
+    const h = harness([
+      screen(
+        ["DATE __ / ____", "PASS"],
+        [
+          { row: 1, col: 1, length: 5, protected: true, hidden: false },
+          { row: 1, col: 6, length: 2, protected: false, hidden: false },
+          { row: 1, col: 11, length: 4, protected: false, hidden: false },
+          { row: 2, col: 6, length: 8, protected: false, hidden: true },
+        ],
+      ),
+    ]);
+    await act(h, connect, context(TN3270));
+    const type = (text: string) =>
+      act(
+        h,
+        {
+          type: "terminal.type",
+          target: { by: "terminal", position: { row: 1, col: 6 } },
+          text,
+        },
+        context(TN3270),
+      );
+    expect((await type("122026")).ok).toBe(true);
+    expect(reasonOf(await type("1220261"))).toBe("SECRET_TARGET");
+  });
+
+  test("TM1: on a VT screen plain text is not typed at a password prompt", async () => {
+    const at = async (line: string, text = "hunter2") => {
+      const h = harness([
+        screen(["$ ", line], [], {
+          cursor: { row: 2, col: line.length + 1 },
+          cols: 100,
+        }),
+      ]);
+      await act(h, connect, context(SSH));
+      // A position on the cursor's row: the step itself does not say what it types into.
+      const result = await act(
+        h,
+        {
+          type: "terminal.type",
+          target: { by: "terminal", position: { row: 2, col: 1 } },
+          text,
+        },
+        context(SSH),
+      );
+      return result.ok ? "typed" : reasonOf(result);
+    };
+    for (const prompt of [
+      "Password: ",
+      "[sudo] password for robot: ",
+      "robot@unix.example.com's password: ",
+      "Enter passphrase for key '/home/robot/.ssh/id_ed25519': ",
+      "New password (again): ",
+      "Password (8 to 12 characters):",
+      "Enter PIN: ",
+      "Verification code: ",
+    ]) {
+      expect([prompt, await at(prompt)]).toEqual([prompt, "SECRET_TARGET"]);
+    }
+    for (const prompt of [
+      "login: ",
+      "$ ",
+      "robot@host:~/password-tools$ ",
+      "Reset password (y/n): ",
+      "1. Change password  2. Exit  Option: ",
+      "Opinion: ",
+    ]) {
+      expect([prompt, await at(prompt)]).toEqual([prompt, "typed"]);
+    }
+    // An empty answer gives nothing away.
+    expect(await at("Password: ", "")).toBe("typed");
+  });
+
   test("a VT step types at the cursor when its text target is on screen", async () => {
     const h = harness([screen(["$ "], [], { cursor: { row: 1, col: 3 } })]);
     await act(h, connect, context(SSH));

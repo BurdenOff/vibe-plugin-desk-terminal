@@ -60,7 +60,9 @@ import {
 } from "./hosts.js";
 import { hasControls } from "./sanitize.js";
 import {
+  atPasswordPrompt,
   fieldAt,
+  reachesHiddenField,
   maskSecrets,
   resolveTarget,
   roomInField,
@@ -943,7 +945,7 @@ export class TerminalDeskBackend {
             },
           );
         }
-        await this.placeCursor(entry, action.target, false);
+        await this.placeCursor(entry, action.target, action.text);
         await session.typeText(action.text);
         return { ok: true };
       }
@@ -993,18 +995,19 @@ export class TerminalDeskBackend {
    * target must be an input field (a field locator, or a position or text
    * inside one); on a VT screen, where typing always happens at the cursor,
    * the target must be text on the screen or a position on the cursor's row.
+   * Plain text never goes where a secret goes (TM1).
    */
   private async placeCursor(
     entry: Entry,
     target: TerminalTarget,
-    secret: boolean,
-  ): Promise<number | undefined> {
+    text: string,
+  ): Promise<void> {
     const snapshot = await this.masked(entry);
-    const checked = validateTargetOnSnapshot(snapshot, target, secret);
-    if (!snapshot.formatted || !checked.at) return undefined;
+    const checked = validateTargetOnSnapshot(snapshot, target, false);
+    if (text.length > 0) refusePlainSecret(snapshot, checked, text.length);
+    if (!snapshot.formatted || !checked.at) return;
     await entry.session.moveCursor(checked.at.row, checked.at.col);
-    if (secret || "field" in target) await entry.session.eraseToEndOfField();
-    return checked.room;
+    if ("field" in target) await entry.session.eraseToEndOfField();
   }
 
   /**
@@ -1350,6 +1353,30 @@ function validateTargetOnSnapshot(
     at,
     room: roomInField(snapshot, field, at.row, at.col),
   };
+}
+
+/**
+ * A step's text is stored with the workflow and logged, so it must not be a
+ * secret. The screen says where secrets go: a non-display field, which the
+ * text could also reach by running past the end of its own field, and on a
+ * screen without fields a password prompt before the cursor (BOFF-20123).
+ */
+function refusePlainSecret(
+  snapshot: ScreenSnapshot,
+  checked: CheckedTarget,
+  length: number,
+): void {
+  const secret = snapshot.formatted
+    ? checked.field !== undefined &&
+      checked.at !== undefined &&
+      reachesHiddenField(snapshot, checked.field, checked.at, length)
+    : atPasswordPrompt(snapshot);
+  if (!secret) return;
+  throw new TerminalDeskError(
+    "UNSUPPORTED_ON_DESK",
+    "Plain text cannot be typed where a password goes; use terminal.secret_fill",
+    { reason: "SECRET_TARGET" },
+  );
 }
 
 function validateTargetForSecret(
