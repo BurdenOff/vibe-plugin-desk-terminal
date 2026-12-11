@@ -22,6 +22,9 @@ export function writeBounded(
   data: string | Uint8Array,
   overflow: () => void,
 ): void {
-  if (stream.writableLength + data.length > MAX_OUTBOUND_BYTES) overflow();
+  // Text is counted in the UTF-8 bytes it goes out as, not in UTF-16 units.
+  const bytes =
+    typeof data === "string" ? Buffer.byteLength(data, "utf8") : data.length;
+  if (stream.writableLength + bytes > MAX_OUTBOUND_BYTES) overflow();
   else stream.write(data);
 }

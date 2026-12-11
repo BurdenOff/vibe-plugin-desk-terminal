@@ -348,6 +348,7 @@ describe("H2: host approval bound to resolved destination IP", () => {
       detail: { reason: "RESTRICTED_IP" },
     });
 
+    const socket = new FakeSocket({ silent: true });
     let connectedHost: string | undefined;
     const fakeClient = new EventEmitter() as EventEmitter & {
       connect: (cfg: { host: string }) => void;
@@ -375,9 +376,13 @@ describe("H2: host approval bound to resolved destination IP", () => {
         timeoutMs: 2_000,
         lookup: testLookup,
         createClient: () => fakeClient as unknown as Client,
+        createSocket: () => socket.asSocket(),
       }),
     ).rejects.toMatchObject({ code: "TERMINAL_CONNECT_FAILED" });
     expect(connectedHost).toBe(TEST_PUBLIC_IP);
+    // The socket handed to ssh2 dialed the pinned address too, and was closed with the failure.
+    expect(socket.dialed).toEqual({ host: TEST_PUBLIC_IP, port: 22 });
+    expect(socket.destroyed).toBe(true);
   });
 
   test("s3270 pins IP with -accepthostname and blocks DNS rebinding before probe", async () => {
@@ -2025,6 +2030,7 @@ describe("Review blockers & Codex re-audit regression tests", () => {
       timeoutMs: 2_000,
       lookup: testLookup,
       createClient: () => fakeClient as unknown as Client,
+      createSocket: () => new FakeSocket({ silent: true }).asSocket(),
     });
     const vt = new VtSession({ protocol: "ssh", channel });
     // Remote server closes ONLY the shell channel, leaving TCP/SSH open.

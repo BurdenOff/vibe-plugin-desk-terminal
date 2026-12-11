@@ -10,6 +10,15 @@
  * emulator's buffer with control characters removed. Scrollback is capped at
  * 10,000 lines, and pending inbound bytes are bounded with backpressure (M3).
  * A string sequence that never ends ends the session.
+ *
+ * The emulator does some control sequences once per count (scroll, insert or
+ * delete lines, tab, repeat a character) in one go, so a few bytes could keep
+ * the shared event loop busy for minutes. The filter lowers those counts to
+ * the screen's size, which leaves the screen the same, and a handler drops any
+ * that still asks for more. Host text reaches the emulator in pieces of at
+ * most `VT_WRITE_PIECE` characters, and the emulator lets other work run
+ * between pieces, so one piece is the longest it can hold up the others
+ * (BOFF-20241).
  */
 import { Terminal } from "@xterm/headless";
 import type {
@@ -20,6 +29,9 @@ import type {
 import { TerminalDeskError } from "./errors.js";
 import {
   isAllowedEmulatorReply,
+  REPEAT_CONTROL_FINALS,
+  repeatLimitFor,
+  type RepeatLimits,
   stripControls,
   VtStreamFilter,
 } from "./sanitize.js";
@@ -47,6 +59,23 @@ export const VT_SCROLLBACK_LINES = 10_000;
 export const VT_BACKPRESSURE_HIGH_WATER = 256 * 1024;
 /** Hard cap on pending emulator write bytes; exceeding it closes the session (M3). */
 export const VT_MAX_PENDING_BYTES = 1024 * 1024;
+/** The most host characters handed to the emulator in one write (BOFF-20241). */
+export const VT_WRITE_PIECE = 1024;
+
+/** Text cut into pieces of at most `size` characters, never inside a surrogate pair. */
+export function writePieces(text: string, size: number): string[] {
+  const pieces: string[] = [];
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(text.length, start + size);
+    const last = text.charCodeAt(end - 1);
+    // Keep a high surrogate with the low surrogate after it.
+    if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
+    pieces.push(text.slice(start, end));
+    start = end;
+  }
+  return pieces;
+}
 
 /** What each key sends. Application cursor mode changes the arrow keys. */
 function keySequence(
@@ -95,7 +124,7 @@ export class VtSession implements TerminalSession {
   readonly protocol: Extract<TerminalProtocol, "ssh" | "telnet">;
   private readonly terminal: Terminal;
   private readonly channel: VtChannel;
-  private readonly filter = new VtStreamFilter();
+  private readonly filter: VtStreamFilter;
   private readonly changes = new ChangeSignal();
   private readonly maxPendingBytes: number;
   private ended = false;
@@ -109,12 +138,29 @@ export class VtSession implements TerminalSession {
     this.protocol = options.protocol;
     this.channel = options.channel;
     this.maxPendingBytes = options.maxPendingBytes ?? VT_MAX_PENDING_BYTES;
+    const limits: RepeatLimits = {
+      lines: options.rows ?? 24,
+      columns: options.cols ?? 80,
+    };
+    this.filter = new VtStreamFilter(limits);
     this.terminal = new Terminal({
-      cols: options.cols ?? 80,
-      rows: options.rows ?? 24,
+      cols: limits.columns,
+      rows: limits.lines,
       scrollback: VT_SCROLLBACK_LINES,
       allowProposedApi: true,
     });
+    // Behind the filter: a repeating sequence that still asks for more than
+    // the screen holds is dropped instead of run (BOFF-20241).
+    for (const final of REPEAT_CONTROL_FINALS) {
+      const limit = repeatLimitFor(final, limits) ?? 0;
+      this.terminal.parser.registerCsiHandler({ final }, (params) =>
+        params.some((param) =>
+          (Array.isArray(param) ? param : [param]).some(
+            (value) => value > limit,
+          ),
+        ),
+      );
+    }
     // Belt and braces behind the stream filter: swallow every OSC we know of and every DCS.
     for (const osc of [
       0, 1, 2, 4, 7, 8, 10, 11, 12, 52, 104, 110, 111, 112, 1337,
@@ -156,19 +202,28 @@ export class VtSession implements TerminalSession {
         this.paused = true;
         this.channel.pause?.();
       }
-      this.terminal.write(clean, () => {
-        this.pendingBytes = Math.max(0, this.pendingBytes - byteLength);
-        this.pendingWrites = Math.max(0, this.pendingWrites - 1);
-        if (
-          this.paused &&
-          !this.ended &&
-          this.pendingBytes < VT_BACKPRESSURE_HIGH_WATER / 2
-        ) {
-          this.paused = false;
-          this.channel.resume?.();
+      const pieces = writePieces(clean, VT_WRITE_PIECE);
+      const lastPiece = pieces.length - 1;
+      pieces.forEach((piece, index) => {
+        // The emulator writes in order, so the last piece's callback means all of them are done.
+        if (index < lastPiece) {
+          this.terminal.write(piece);
+          return;
         }
-        this.hostRevision++;
-        this.changes.notify();
+        this.terminal.write(piece, () => {
+          this.pendingBytes = Math.max(0, this.pendingBytes - byteLength);
+          this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+          if (
+            this.paused &&
+            !this.ended &&
+            this.pendingBytes < VT_BACKPRESSURE_HIGH_WATER / 2
+          ) {
+            this.paused = false;
+            this.channel.resume?.();
+          }
+          this.hostRevision++;
+          this.changes.notify();
+        });
       });
     });
     this.channel.onClose(() => {

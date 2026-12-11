@@ -209,6 +209,10 @@ export class FakeSession implements TerminalSession {
 export class FakeSocket extends EventEmitter {
   readonly written: Uint8Array[] = [];
   destroyed = false;
+  /** Unsent bytes, as a test sets them. */
+  writableLength = 0;
+  /** Where `connect` dialed, for a socket handed to `ssh2`. */
+  dialed: { host: string; port: number } | undefined;
   /** Whether the code stopped reading, and how often it did. */
   paused = false;
   pauses = 0;
@@ -222,6 +226,11 @@ export class FakeSocket extends EventEmitter {
       else if (!options.silent)
         this.emit(options.secure ? "secureConnect" : "connect");
     }, 0);
+  }
+
+  connect(options: { host: string; port: number }): this {
+    this.dialed = { host: options.host, port: options.port };
+    return this;
   }
 
   write(data: Uint8Array | string): boolean {
