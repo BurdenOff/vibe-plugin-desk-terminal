@@ -33,9 +33,12 @@ const query = [0x04, 0xf3, 0x00, 0x05, 0xd9, 0x70, 0x00];
 
 /** A socket whose peer does not read: everything written stays unsent. */
 class StuckSocket extends FakeSocket {
-  unsent = 0;
-  get writableLength(): number {
-    return this.unsent;
+  /** The unsent bytes, kept in the fake's own `writableLength`. */
+  get unsent(): number {
+    return this.writableLength;
+  }
+  set unsent(value: number) {
+    this.writableLength = value;
   }
 }
 

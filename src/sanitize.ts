@@ -43,7 +43,60 @@ const BEL = 0x07;
 /** The longest string sequence a host may send: far more than a title, a link or a clipboard needs. */
 export const MAX_CONTROL_STRING = 1024 * 1024;
 
-type FilterState = "text" | "esc" | "string" | "stringEsc";
+const CAN = 0x18;
+const SUB = 0x1a;
+const DEL = 0x7f;
+/** The 8-bit form of `ESC [`. */
+const C1_CSI = 0x9b;
+
+/**
+ * The longest control sequence (`ESC [` ... final) passed on. Real ones,
+ * colours with many parameters included, stay well under it; a longer one is
+ * dropped whole, so no count can hide behind padding.
+ */
+export const MAX_CONTROL_SEQUENCE = 128;
+
+/**
+ * The most a host may ask for at once in a control sequence whose emulator
+ * handler repeats its work once per count (BOFF-20241): scroll up or down
+ * (`S`, `T`), insert or delete lines (`L`, `M`), tab forward or back (`I`,
+ * `Z`) and repeat the last character (`b`). Scrolling, inserting or deleting
+ * more lines than the screen has gives the same screen as the screen's
+ * height, and tabbing or repeating past the line's width gives the same as
+ * the width, so a count is lowered to these without changing what the
+ * screen shows.
+ */
+export interface RepeatLimits {
+  /** The screen's height in rows. */
+  lines: number;
+  /** The screen's width in columns. */
+  columns: number;
+}
+
+/** Which limit applies to each repeating final byte. */
+const REPEAT_FINALS: Readonly<Record<string, keyof RepeatLimits>> = {
+  S: "lines",
+  T: "lines",
+  L: "lines",
+  M: "lines",
+  I: "columns",
+  Z: "columns",
+  b: "columns",
+};
+
+/** The final bytes whose counts `RepeatLimits` bound. */
+export const REPEAT_CONTROL_FINALS = Object.keys(REPEAT_FINALS);
+
+/** The limit for a final byte, or undefined when it does not repeat. */
+export function repeatLimitFor(
+  final: string,
+  limits: RepeatLimits,
+): number | undefined {
+  const key = REPEAT_FINALS[final];
+  return key === undefined ? undefined : limits[key];
+}
+
+type FilterState = "text" | "esc" | "csi" | "csiDrop" | "string" | "stringEsc";
 
 /**
  * A streaming filter for a VT data stream that drops every string control
@@ -53,17 +106,28 @@ type FilterState = "text" | "esc" | "string" | "stringEsc";
  * A string ends at BEL or ST (`ESC \` or U+009C). The filter keeps its state
  * between chunks, so a sequence split across reads is still dropped. A host
  * whose string passes `MAX_CONTROL_STRING` is cut off (`overlong`).
+ *
+ * Given `RepeatLimits`, it also lowers the counts of the control sequences
+ * that repeat their work per count (`ESC [ 2147483647 S` would otherwise keep
+ * the emulator busy for an hour), and drops any control sequence longer than
+ * `MAX_CONTROL_SEQUENCE`. Inside a control sequence it follows the emulator's
+ * parser: C0 controls act at once, DEL is ignored, `ESC`, CAN, SUB, a C1
+ * control or any other character ends the sequence unfinished.
  */
 export class VtStreamFilter {
   private state: FilterState = "text";
   private stringLength = 0;
+  /** The control sequence read so far, its opener included. */
+  private sequence = "";
+
+  constructor(private readonly limits?: RepeatLimits) {}
 
   /** The host sent a string past the cap, or one that never ends: the caller ends the session. */
   get overlong(): boolean {
     return this.stringLength > MAX_CONTROL_STRING;
   }
 
-  /** The chunk with string sequences removed. */
+  /** The chunk with string sequences removed and repeat counts bounded. */
   push(chunk: string): string {
     let out = "";
     for (const char of chunk) {
@@ -74,19 +138,7 @@ export class VtStreamFilter {
       }
       switch (this.state) {
         case "text":
-          if (code === ESC) {
-            this.state = "esc";
-          } else if (
-            code === 0x9d ||
-            code === 0x90 ||
-            code === 0x98 ||
-            code === 0x9e ||
-            code === 0x9f
-          ) {
-            this.enterString();
-          } else {
-            out += char;
-          }
+          out += this.text(char, code);
           break;
         case "esc":
           if (
@@ -97,10 +149,16 @@ export class VtStreamFilter {
             char === "_"
           ) {
             this.enterString();
+          } else if (char === "[") {
+            this.enterSequence("\u001b[");
           } else {
             this.state = "text";
             out += "\u001b" + char;
           }
+          break;
+        case "csi":
+        case "csiDrop":
+          out += this.sequenceChar(char, code);
           break;
         case "string":
           // Everything inside a string is dropped.
@@ -117,6 +175,88 @@ export class VtStreamFilter {
       }
     }
     return out;
+  }
+
+  /** A character outside any sequence: what of it goes on. */
+  private text(char: string, code: number): string {
+    if (code === ESC) {
+      this.state = "esc";
+      return "";
+    }
+    if (
+      code === 0x9d ||
+      code === 0x90 ||
+      code === 0x98 ||
+      code === 0x9e ||
+      code === 0x9f
+    ) {
+      this.enterString();
+      return "";
+    }
+    if (code === C1_CSI) {
+      this.enterSequence(char);
+      return "";
+    }
+    return char;
+  }
+
+  /** A character inside a control sequence: what goes on now. */
+  private sequenceChar(char: string, code: number): string {
+    if (code >= 0x20 && code <= 0x3f) {
+      // A parameter, a private marker or an intermediate byte.
+      if (this.state === "csi") {
+        this.sequence += char;
+        if (this.sequence.length > MAX_CONTROL_SEQUENCE) {
+          this.state = "csiDrop";
+          this.sequence = "";
+        }
+      }
+      return "";
+    }
+    if (code >= 0x40 && code <= 0x7e) {
+      const finished = this.state === "csi" ? this.bounded(char) : "";
+      this.state = "text";
+      this.sequence = "";
+      return finished;
+    }
+    if (code === DEL) return "";
+    if (code === ESC) {
+      this.sequence = "";
+      this.state = "esc";
+      return "";
+    }
+    if (code === CAN || code === SUB) {
+      this.sequence = "";
+      this.state = "text";
+      return char;
+    }
+    // Any other C0 control acts where it stands, and the sequence goes on.
+    if (code < 0x20) return char;
+    // A C1 control ends the sequence and is read on its own; anything else
+    // ends it and is dropped, as the emulator drops it.
+    this.sequence = "";
+    this.state = "text";
+    return code <= 0x9f ? this.text(char, code) : "";
+  }
+
+  /** The finished sequence, its counts lowered to the screen when it repeats. */
+  private bounded(final: string): string {
+    const whole = this.sequence + final;
+    const limit = this.limits ? repeatLimitFor(final, this.limits) : undefined;
+    if (limit === undefined) return whole;
+    const opener = this.sequence.startsWith("\u001b[") ? 2 : 1;
+    const parameters = this.sequence.slice(opener);
+    // Private markers and intermediates make it a different sequence.
+    if (!/^[\d;:]*$/.test(parameters)) return whole;
+    const lowered = parameters.replace(/\d+/g, (digits) =>
+      Number(digits) > limit ? String(limit) : digits,
+    );
+    return this.sequence.slice(0, opener) + lowered + final;
+  }
+
+  private enterSequence(opener: string): void {
+    this.state = "csi";
+    this.sequence = opener;
   }
 
   private enterString(): void {

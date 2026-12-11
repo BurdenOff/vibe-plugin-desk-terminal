@@ -32,6 +32,11 @@ declare module "ssh2" {
     agent?: string;
     agentForward?: boolean;
     authHandler?: Array<"password" | "publickey">;
+    /**
+     * A connected (or connecting) stream to use instead of opening one from
+     * `host` and `port`; a `net.Socket` that is still connecting is waited for.
+     */
+    sock?: Duplex;
   }
 
   export interface TcpConnectionDetails {
