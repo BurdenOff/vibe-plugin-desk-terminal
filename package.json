@@ -67,12 +67,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Algoshred/vibe-plugin-desk-terminal.git"
+    "url": "git+https://github.com/BurdenOff/vibe-plugin-desk-terminal.git"
   },
   "bugs": {
-    "url": "https://github.com/Algoshred/vibe-plugin-desk-terminal/issues"
+    "url": "https://github.com/BurdenOff/vibe-plugin-desk-terminal/issues"
   },
-  "homepage": "https://github.com/Algoshred/vibe-plugin-desk-terminal#readme",
+  "homepage": "https://github.com/BurdenOff/vibe-plugin-desk-terminal#readme",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
