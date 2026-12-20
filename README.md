@@ -6,7 +6,7 @@ The terminal desk provider for FluidGrids RPA (plan package P6-07, BOFF-18810). 
 - **IBM i (TN5250)** through an in-house TypeScript subset of the 5250 data stream;
 - **Unix and other hosts (VT)** over SSH ([`ssh2`](https://github.com/mscdex/ssh2)) or telnet, emulated with [`@xterm/headless`](https://github.com/xtermjs/xterm.js).
 
-It implements the desk contract's additive target kind `terminal` and the seven `terminal.*` actions of fluidgrids-specs `product/specs/rpa/contracts/rpa-phase6-v1.schema.json` (contracts README sections 54.7, 55, 58, 59 and 61.2, and the P6-07 addendum to `desk-contract-v3.md`). The shapes, validators and error mapping come from [`@burdenoff/ui-engine/terminal`](https://github.com/Algoshred/burdenoff-ui-engine).
+It implements the desk contract's additive target kind `terminal` and the seven `terminal.*` actions of fluidgrids-specs `product/specs/rpa/contracts/rpa-phase6-v1.schema.json` (contracts README sections 54.7, 55, 58, 59 and 61.2, and the P6-07 addendum to `desk-contract-v3.md`). The shapes, validators and error mapping come from [`@burdenoff/ui-engine/terminal`](https://github.com/BurdenOff/burdenoff-ui-engine).
 
 ## Status: dormant
 
