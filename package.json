@@ -37,9 +37,8 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@burdenoff/toolchain": "2026.1224.6",
+    "@burdenoff/toolchain": "2026.1226.2",
     "@types/bun": "^1.5.0",
-    "eslint": "^10.16.0",
     "knip": "^6.50.0",
     "rimraf": "^6.1.4",
     "typescript": "6.0.3"
@@ -83,5 +82,20 @@
     "README.md",
     "LICENSE",
     "vibe-plugin.sig.json"
-  ]
+  ],
+  "boff": {
+    "lint": {
+      "profile": "node",
+      "rules": {
+        "no-unassigned-vars": "error",
+        "no-useless-assignment": "error",
+        "preserve-caught-error": [
+          "error",
+          {
+            "requireCatchParameter": false
+          }
+        ]
+      }
+    }
+  }
 }
