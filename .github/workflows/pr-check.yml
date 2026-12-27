@@ -38,14 +38,16 @@ jobs:
       contents: read
       checks: write
     with:
-      runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+      # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
+      runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_RUNNER || 'ubuntu-latest' }}
 
   security:
     uses: ./.github/workflows/ci-workflows--common-security-scan.yml
     permissions:
       contents: read
     with:
-      runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+      # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
+      runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_RUNNER || 'ubuntu-latest' }}
 
   # Repository specific: the TN3270 path against the real s3270 of the Ubuntu
   # package (the build the plugin pins), driven against an in-process fake
@@ -54,7 +56,8 @@ jobs:
   # unpinned binary fail the job instead.
   s3270:
     name: TN3270 tests (real s3270)
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
+    runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -86,7 +89,8 @@ jobs:
     name: PR Gate
     if: always()
     needs: [checks, security, s3270]
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
+    runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions: {}
     steps:

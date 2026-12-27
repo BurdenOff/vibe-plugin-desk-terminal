@@ -6,7 +6,7 @@ The terminal desk provider for FluidGrids RPA (plan package P6-07, BOFF-18810). 
 - **IBM i (TN5250)** through an in-house TypeScript subset of the 5250 data stream;
 - **Unix and other hosts (VT)** over SSH ([`ssh2`](https://github.com/mscdex/ssh2)) or telnet, emulated with [`@xterm/headless`](https://github.com/xtermjs/xterm.js).
 
-It implements the desk contract's additive target kind `terminal` and the seven `terminal.*` actions of fluidgrids-specs `product/specs/rpa/contracts/rpa-phase6-v1.schema.json` (contracts README sections 54.7, 55, 58, 59 and 61.2, and the P6-07 addendum to `desk-contract-v3.md`). The shapes, validators and error mapping come from [`@burdenoff/ui-engine/terminal`](https://github.com/BurdenOff/burdenoff-ui-engine).
+It implements the desk contract's additive target kind `terminal` and the seven `terminal.*` actions of fluidgrids-specs `product/specs/rpa/contracts/rpa-phase6-v1.schema.json` (contracts README sections 54.7, 55, 58, 59 and 61.2, and the P6-07 addendum to `desk-contract-v3.md`). The shapes, validators and error mapping come from [`@burdenoff/ui-engine/terminal`](https://www.npmjs.com/package/@burdenoff/ui-engine).
 
 ## Status: dormant
 
@@ -62,10 +62,10 @@ Error codes: `TERMINAL_SECRET_FIELD_MISMATCH`, `TERMINAL_HOST_KEY_MISMATCH`, `TE
 
 - A push to `main` that changes more than documentation runs `.github/workflows/release.yml`. It stamps the next free CalVer version, runs `boff sanity --force`, builds, signs the package with the `VIBE_PLUGIN_SIGNING_KEY` secret under the key id in `VIBE_PLUGIN_SIGNING_KEY_ID` (`vc-plugins-2026-11`), checks the packed tarball the way the agent does, and publishes it to npm under the **`preview`** dist-tag through npm trusted publishing (GitHub Actions OIDC, no npm token; the first versions use a token, see below).
 - **Promotion:** after a preview release passed its desk checks, dispatch the workflow with `dist-tag: latest`. Trusted publishing cannot move a dist-tag, so this publishes the next free version of the same commit under `latest`. Check that version with the agent's verifier, then move the agent catalogue pin to it.
-- **First publish:** until the repository variable `NPM_PUBLISH_ENABLED` is `true`, every run is a dry run that builds, signs and packs the tarball and publishes nothing. npm registers a trusted publisher only for a package that exists, so the first versions publish with the repository variable `NPM_AUTH_MODE=token`, which hands the org secret `NPM_TOKEN` to the hosted publish job only (the build job installs with `NPM_READ_TOKEN`). Then a maintainer with an npm session on the `@vibecontrols` scope runs `npm trust github @vibecontrols/vibe-plugin-desk-terminal --file release.yml --repo Algoshred/vibe-plugin-desk-terminal --allow-publish --yes` and deletes `NPM_AUTH_MODE`, so the next run publishes through OIDC.
+- **First publish:** until the repository variable `NPM_PUBLISH_ENABLED` is `true`, every run is a dry run that builds, signs and packs the tarball and publishes nothing. npm registers a trusted publisher only for a package that exists, so the first versions publish with the repository variable `NPM_AUTH_MODE=token`, which hands the org secret `NPM_TOKEN` to the hosted publish job only (the build job installs with `NPM_READ_TOKEN`). Then a maintainer with an npm session on the `@vibecontrols` scope runs `npm trust github @vibecontrols/vibe-plugin-desk-terminal --file release.yml --repo BurdenOff/vibe-plugin-desk-terminal --allow-publish --yes` and deletes `NPM_AUTH_MODE`, so the next run publishes through OIDC.
 - Never clear `VIBE_PLUGIN_SIGNING_KEY_ID` to get a release through: the agent refuses an unsigned desk plugin. Unpublish and deprecate need an npm owner session (`npm-unpublish.yml` prints the commands).
 
-**Check a published release** with the agent's verifier and trust root (a clone of `Algoshred/vibecontrols-agent` next to this one):
+**Check a published release.** The VibeControls agent checks the signature itself every time it installs the plugin and refuses a package that does not match. Maintainers can run the same check by hand with the agent's verifier and trust root. The agent's source is not public, so this needs a maintainer's checkout of it next to this repository:
 
 ```bash
 mkdir -p ../desk-terminal-check && cd ../desk-terminal-check
