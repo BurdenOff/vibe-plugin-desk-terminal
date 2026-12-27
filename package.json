@@ -30,8 +30,8 @@
     "audit": "bun audit --audit-level=high"
   },
   "dependencies": {
-    "@burdenoff/ui-engine": "2026.1205.4",
-    "@vibecontrols/plugin-sdk": "2026.1203.4",
+    "@burdenoff/ui-engine": "2026.1223.1",
+    "@vibecontrols/plugin-sdk": "2026.1219.1",
     "@xterm/headless": "6.0.0",
     "ssh2": "1.17.0",
     "zod": "4.6.7"
